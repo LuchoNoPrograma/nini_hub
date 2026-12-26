@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:drift/drift.dart' hide isNull;
 import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -9,6 +11,8 @@ import 'package:nini_hub/features/accounts/domain/account.dart';
 import 'package:nini_hub/features/accounts/domain/account_device_auth.dart';
 import 'package:nini_hub/features/profiles/data/profile_discovery_service.dart';
 import 'package:nini_hub/features/profiles/domain/profile.dart';
+import 'package:nini_hub/features/usage/domain/usage.dart';
+import 'package:nini_hub/features/usage/domain/usage_ports.dart';
 
 void main() {
   test(
@@ -153,6 +157,7 @@ void main() {
         ..selects = 0
         ..statements.clear();
       final scheduledHeartbeats = <String>[];
+      final usageProvider = _PendingUsageProvider();
       final container = ProviderContainer(
         overrides: [
           databaseProvider.overrideWithValue(database),
@@ -162,6 +167,7 @@ void main() {
           heartbeatScheduledProbeProvider.overrideWithValue(
             (profileId) async => scheduledHeartbeats.add(profileId),
           ),
+          usageProviderProvider.overrideWithValue(usageProvider),
         ],
       );
       addTearDown(() async {
@@ -184,12 +190,30 @@ void main() {
             scheduler.nextProbeAt('account') != null,
         isTrue,
       );
-      expect(
-        counter.statements.where(
-          (statement) => statement.toLowerCase().contains('cost_shares'),
+      int projections() => counter.statements
+          .where((statement) => statement.toLowerCase().contains('cost_shares'))
+          .length;
+      expect(projections(), 1);
+
+      // An account without quota is read right after bootstrap. Only that
+      // finished read may load the projection again.
+      await usageProvider.started.future;
+      expect(projections(), 1);
+      usageProvider.result.complete(
+        UsageSnapshot(
+          status: UsageRefreshStatus.error,
+          startedAt: DateTime.now().toUtc(),
+          completedAt: DateTime.now().toUtc(),
+          errorCode: 'NETWORK_ERROR',
+          errorMessage: 'offline',
         ),
-        hasLength(1),
       );
+      for (var attempt = 0; attempt < 100 && projections() < 2; attempt++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(projections(), 2);
+      expect(usageProvider.reads, 1);
     },
   );
 
@@ -350,6 +374,19 @@ final class _SelectCounter extends QueryInterceptor {
     selects++;
     statements.add(statement);
     return super.runSelect(executor, statement, args);
+  }
+}
+
+final class _PendingUsageProvider implements UsageProvider {
+  final started = Completer<void>();
+  final result = Completer<UsageSnapshot>();
+  int reads = 0;
+
+  @override
+  Future<UsageSnapshot> refresh(Profile profile) {
+    reads++;
+    if (!started.isCompleted) started.complete();
+    return result.future;
   }
 }
 

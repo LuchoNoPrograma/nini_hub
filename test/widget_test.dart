@@ -1295,7 +1295,7 @@ commands = ["export MULTICLI_HOME='/home/nini/Perfiles X'", "$target launch code
     await tester.tap(find.text('Iniciar ciclo'));
     await tester.pumpAndSettle();
     expect(find.text('Iniciar ciclo de Ari'), findsOneWidget);
-    expect(find.textContaining('consulta mínima real'), findsOneWidget);
+    expect(find.textContaining('solicitud mínima'), findsOneWidget);
     await tester.tap(find.text('Cancelar'));
     await tester.pumpAndSettle();
 
@@ -1311,13 +1311,24 @@ commands = ["export MULTICLI_HOME='/home/nini/Perfiles X'", "$target launch code
       find.descendant(of: ariPicker, matching: find.byIcon(Icons.check_circle)),
       findsOneWidget,
     );
-    expect(
-      tester
-          .widget<ListView>(find.byKey(const Key('launch-account-list')))
-          .controller!
-          .offset,
-      greaterThan(0),
+    // Sorted by availability, the only account with quota comes first.
+    final launchList = tester
+        .widget<ListView>(find.byKey(const Key('launch-account-list')))
+        .controller!;
+    expect(launchList.offset, 0);
+    await tester.tap(find.byTooltip('Ordenar cuentas'));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.ancestor(
+        of: find.text('Nombre (A-Z)'),
+        matching: find.byWidgetPredicate(
+          (widget) => widget is CheckedPopupMenuItem,
+        ),
+      ),
     );
+    await tester.pumpAndSettle();
+    expect(launchList.offset, greaterThan(0));
+    expect(ariPicker.hitTestable(), findsOneWidget);
     expect(
       find.descendant(of: ariPicker, matching: find.text('88% disponible')),
       findsOneWidget,
