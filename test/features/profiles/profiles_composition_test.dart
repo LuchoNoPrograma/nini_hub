@@ -69,7 +69,12 @@ void main() {
       expect(stored.commandName, 'codex-new-team');
       expect(stored.profileHome, p.join(root.path, 'codex', 'new-team'));
 
+      final callsBeforeDelete = runner.calls.length;
       expect(await controller.delete(DeleteProfileCommand(profileId)), isTrue);
+      expect(
+        runner.calls.skip(callsBeforeDelete).map((call) => call.arguments[1]),
+        ['delete'],
+      );
 
       expect(
         container.read(profilesControllerProvider).findById(profileId),

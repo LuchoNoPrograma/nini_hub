@@ -77,13 +77,13 @@ void main() {
     expect(fixture.state.findById(renamed.id)?.isFavorite, isTrue);
 
     fixture.repository.profile = displayed;
-    fixture.discovery.profiles = [_profile()];
+    fixture.repository.listedProfiles = [_profile()];
     expect(
       await fixture.controller.delete(DeleteProfileCommand(renamed.id)),
       isTrue,
     );
     expect(fixture.state.findById(renamed.id), isNull);
-    expect(fixture.discovery.calls, 4);
+    expect(fixture.discovery.calls, 3);
     expect(fixture.repository.savedDisplayData, ['created:Equipo:true']);
   });
 
@@ -282,7 +282,11 @@ final class _MemoryRepository implements ProfileRepository {
   _MemoryRepository(this.profile);
 
   Profile? profile;
+  List<Profile>? listedProfiles;
   final List<String> savedDisplayData = [];
+
+  @override
+  Future<List<Profile>> listAll() async => listedProfiles ?? [?profile];
 
   @override
   Future<Profile?> findById(String profileId) async =>

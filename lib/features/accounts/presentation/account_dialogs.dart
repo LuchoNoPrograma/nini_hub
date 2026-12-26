@@ -7,6 +7,7 @@ import 'package:nini_hub/core/formatters.dart';
 import 'package:nini_hub/features/accounts/application/account_management.dart';
 import 'package:nini_hub/features/accounts/domain/account.dart';
 import 'package:nini_hub/features/accounts/domain/account_device_auth.dart';
+import 'package:nini_hub/features/accounts/domain/account_failure.dart';
 import 'package:nini_hub/features/accounts/presentation/controllers/accounts_controller.dart';
 import 'package:nini_hub/features/accounts/presentation/state/accounts_state.dart';
 import 'package:nini_hub/features/profiles/domain/profile_provider.dart';
@@ -39,7 +40,7 @@ Future<void> showEditAccountDialog(
   ),
 );
 
-Future<bool> showCodexHeartbeatConfirmation(
+Future<bool> showHeartbeatConfirmation(
   BuildContext context,
   Account account,
 ) async =>
@@ -48,11 +49,11 @@ Future<bool> showCodexHeartbeatConfirmation(
       builder: (dialogContext) => AlertDialog(
         icon: const Icon(Icons.monitor_heart_outlined),
         title: Text('Iniciar ciclo de ${account.profile.displayName}'),
-        content: const SizedBox(
+        content: SizedBox(
           width: 430,
           child: Text(
-            'Codex procesará una consulta mínima real. Esto consume una pequeña '
-            'parte de la cuota y luego se verificará el ancla de reinicio.',
+            'Se usará ${profileProvider(account.profile.toolKey).heartbeatModel} para una solicitud mínima que consume cuota. '
+            'Después se comprobará el reinicio del ciclo.',
           ),
         ),
         actions: [
@@ -1383,7 +1384,9 @@ class _DeviceAuthDialogState extends State<_DeviceAuthDialog> {
   bool confirmed = false;
   bool closing = false;
   bool submittingCode = false;
+  bool codeSubmitted = false;
   String? error;
+  String? errorActionUrl;
   final authorizationCode = TextEditingController();
 
   AccountAuthorizationCodeSession? get _codeSession {
@@ -1398,8 +1401,9 @@ class _DeviceAuthDialogState extends State<_DeviceAuthDialog> {
   @override
   void initState() {
     super.initState();
-    // Code sessions open the official page themselves; a second tab would
-    // start a competing sign-in.
+    // Auto-open only for non-code flows (Codex). Antigravity lets the user
+    // copy or open the link in whichever browser they prefer, and Claude CLI
+    // opens the page itself.
     if (_codeSession == null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         unawaited(_openBrowser());
@@ -1408,16 +1412,50 @@ class _DeviceAuthDialogState extends State<_DeviceAuthDialog> {
     unawaited(_wait());
   }
 
+  Future<void> _pasteCode() async {
+    if (confirmed || submittingCode || closing) return;
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      final text = data?.text?.trim() ?? '';
+      if (!mounted) return;
+      if (text.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('El portapapeles no tiene un código o enlace.'),
+          ),
+        );
+        return;
+      }
+      setState(() {
+        authorizationCode.text = text;
+        authorizationCode.selection = TextSelection.collapsed(
+          offset: text.length,
+        );
+        error = null;
+        errorActionUrl = null;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('No se pudo leer el portapapeles. Pega con Ctrl+V.'),
+        ),
+      );
+    }
+  }
+
   Future<void> _submitCode() async {
     final session = _codeSession;
     if (session == null || submittingCode || confirmed || closing) return;
     setState(() {
       submittingCode = true;
       error = null;
+      errorActionUrl = null;
     });
     try {
       await session.submitAuthorizationCode(authorizationCode.text);
       authorizationCode.clear();
+      if (mounted) setState(() => codeSubmitted = true);
     } catch (exception) {
       if (mounted) setState(() => error = _cleanError(exception));
     } finally {
@@ -1433,7 +1471,24 @@ class _DeviceAuthDialogState extends State<_DeviceAuthDialog> {
         mode: LaunchMode.externalApplication,
       );
     } catch (_) {
-      // The dialog keeps an explicit browser button as a reliable fallback.
+      // The dialog keeps an explicit copyable link as a reliable fallback.
+    }
+  }
+
+  Future<void> _openActionUrl(String url) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.scheme != 'https') return;
+    try {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'No se pudo abrir el navegador. Copia el enlace y ábrelo manualmente.',
+          ),
+        ),
+      );
     }
   }
 
@@ -1468,6 +1523,7 @@ class _DeviceAuthDialogState extends State<_DeviceAuthDialog> {
         setState(() {
           waiting = false;
           error = '$_productName no confirmó el acceso.';
+          errorActionUrl = null;
         });
       }
     } catch (exception) {
@@ -1476,9 +1532,13 @@ class _DeviceAuthDialogState extends State<_DeviceAuthDialog> {
         Navigator.pop(context, exception);
         return;
       }
+      final actionUrl = exception is AccountAuthProviderFailure
+          ? _validHttpsUrl(exception.actionUrl)
+          : null;
       setState(() {
         waiting = false;
         error = _cleanError(exception);
+        errorActionUrl = actionUrl;
       });
     }
   }
@@ -1502,238 +1562,633 @@ class _DeviceAuthDialogState extends State<_DeviceAuthDialog> {
     if (mounted) Navigator.pop(context);
   }
 
+  Widget _buildCodeSessionBody(
+    ThemeData theme,
+    AccountAuthorizationCodeSession codeSession,
+  ) {
+    final provider = profileProviderOrNull(widget.account.profile.toolKey);
+    final displayName = provider?.displayName ?? _productName;
+    final opensItself = codeSession.opensBrowserItself;
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(
+              Icons.phonelink_lock_outlined,
+              size: 26,
+              color: theme.colorScheme.primary,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    confirmed
+                        ? 'Acceso confirmado'
+                        : 'Conectar con $displayName',
+                    style: theme.textTheme.titleMedium,
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    opensItself
+                        ? 'Completa el acceso en tu navegador con la cuenta que quieres vincular.'
+                        : 'El navegador no se abrirá automáticamente. Usa el navegador o perfil que prefieras.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        _AuthStepCard(
+          stepNumber: 1,
+          title: opensItself
+              ? 'Completa el inicio de sesión en tu navegador'
+              : 'Abre o copia este enlace en tu navegador',
+          subtitle: opensItself
+              ? 'Si la página no se abrió sola, copia el enlace o ábrelo desde aquí.'
+              : 'Copia el enlace para abrirlo en el navegador que quieras (o usa "Abrir navegador") e inicia sesión con tu cuenta.',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _CopyableUrlBox(
+                url: widget.session.verificationUrl,
+                copyTooltip: 'Copiar enlace',
+                onCopy: () =>
+                    _copy(widget.session.verificationUrl, 'Enlace copiado.'),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: opensItself
+                    ? [
+                        OutlinedButton.icon(
+                          onPressed: () => _copy(
+                            widget.session.verificationUrl,
+                            'Enlace copiado.',
+                          ),
+                          icon: const Icon(Icons.copy, size: 17),
+                          label: const Text('Copiar enlace'),
+                        ),
+                        FilledButton.icon(
+                          onPressed: confirmed ? null : _openBrowser,
+                          icon: const Icon(Icons.open_in_new, size: 17),
+                          label: const Text('Abrir navegador'),
+                        ),
+                      ]
+                    : [
+                        FilledButton.icon(
+                          onPressed: () => _copy(
+                            widget.session.verificationUrl,
+                            'Enlace copiado.',
+                          ),
+                          icon: const Icon(Icons.copy, size: 17),
+                          label: const Text('Copiar enlace'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: confirmed ? null : _openBrowser,
+                          icon: const Icon(Icons.open_in_new, size: 17),
+                          label: const Text('Abrir navegador'),
+                        ),
+                      ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        _AuthStepCard(
+          stepNumber: 2,
+          title: opensItself
+              ? 'Pega el código si la página te lo muestra (opcional)'
+              : 'Pega el código o la URL final',
+          subtitle: opensItself
+              ? 'Normalmente se confirmará solo al terminar; usa este campo solo si te muestran un código.'
+              : 'Al autorizar el acceso, copia el código que muestre Google (o la URL completa a la que te redirige) y pégalo aquí.',
+          child: Builder(
+            builder: (context) {
+              final field = TextField(
+                controller: authorizationCode,
+                enabled: !confirmed && !submittingCode && waiting,
+                decoration: InputDecoration(
+                  labelText: opensItself
+                      ? 'Código de autorización'
+                      : 'Código o URL final',
+                  hintText: opensItself
+                      ? 'Ejemplo: código de autorización'
+                      : 'Ejemplo: 4/0... o http://localhost/...',
+                  isDense: true,
+                  suffixIcon: IconButton(
+                    tooltip: 'Pegar del portapapeles',
+                    onPressed: confirmed || submittingCode || !waiting
+                        ? null
+                        : () => unawaited(_pasteCode()),
+                    icon: const Icon(Icons.content_paste, size: 18),
+                  ),
+                ),
+                style: const TextStyle(fontFamily: 'monospace'),
+                onSubmitted: (_) => unawaited(_submitCode()),
+              );
+              final submitButton = FilledButton.icon(
+                onPressed: confirmed || submittingCode || !waiting
+                    ? null
+                    : () => unawaited(_submitCode()),
+                icon: submittingCode
+                    ? const SizedBox(
+                        width: 15,
+                        height: 15,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.check, size: 17),
+                label: Text(submittingCode ? 'Enviando…' : 'Confirmar código'),
+              );
+              final compactInput =
+                  MediaQuery.sizeOf(context).width < 560 ||
+                  MediaQuery.textScalerOf(context).scale(14) > 20;
+              if (compactInput) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    field,
+                    const SizedBox(height: 8),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: submitButton,
+                    ),
+                  ],
+                );
+              }
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Expanded(child: field),
+                  const SizedBox(width: 8),
+                  submitButton,
+                ],
+              );
+            },
+          ),
+        ),
+        const SizedBox(height: 14),
+        if (waiting)
+          Row(
+            children: [
+              if (confirmed || opensItself || codeSubmitted)
+                const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              else
+                Icon(
+                  Icons.info_outline,
+                  size: 16,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  confirmed
+                      ? 'Acceso confirmado. Guardando la vinculación…'
+                      : !opensItself && !codeSubmitted
+                      ? 'Completa los 2 pasos para validar el acceso con $_productName.'
+                      : codeSubmitted
+                      ? 'Validando acceso con $_productName…'
+                      : 'Esperando confirmación de $_productName…',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        if (error != null) ...[
+          if (waiting) const SizedBox(height: 10),
+          _AuthErrorCard(
+            message: error!,
+            actionUrl: errorActionUrl,
+            onCopyUrl: errorActionUrl == null
+                ? null
+                : () =>
+                      _copy(errorActionUrl!, 'Enlace de verificación copiado.'),
+            onOpenUrl: errorActionUrl == null
+                ? null
+                : () => unawaited(_openActionUrl(errorActionUrl!)),
+          ),
+        ],
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final action = !widget.isNewProfile && widget.account.profile.hasAuthFile
         ? 'Revincular'
         : 'Vincular';
+    final codeSession = _codeSession;
     return AlertDialog(
       scrollable: true,
       title: Text('$action ${widget.account.profile.displayName}'),
       content: SizedBox(
-        width: 500,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.phonelink_lock_outlined,
-              size: 38,
-              color: theme.colorScheme.primary,
-            ),
-            const SizedBox(height: 16),
-            Text(
-              widget.browser
-                  ? (confirmed
-                        ? 'Acceso confirmado'
-                        : 'Iniciar sesión en el navegador')
-                  : 'Código de dispositivo',
-              style: theme.textTheme.titleMedium,
-            ),
-            if (!widget.browser) ...[
-              const SizedBox(height: 9),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
+        width: codeSession != null ? 540 : 500,
+        child: codeSession != null
+            ? _buildCodeSessionBody(theme, codeSession)
+            : Column(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Flexible(
-                    child: SelectableText(
-                      widget.session.userCode,
-                      textAlign: TextAlign.center,
-                      textDirection: TextDirection.ltr,
-                      style: theme.textTheme.headlineLarge?.copyWith(
-                        fontFamily: 'DeviceCodeMono',
-                        fontWeight: FontWeight.w400,
-                        fontFeatures: const [FontFeature.disable('liga')],
-                        color: theme.colorScheme.primary,
-                      ),
-                    ),
+                  Icon(
+                    Icons.phonelink_lock_outlined,
+                    size: 38,
+                    color: theme.colorScheme.primary,
                   ),
-                  const SizedBox(width: 8),
-                  IconButton(
-                    tooltip: 'Copiar código',
-                    onPressed: () =>
-                        _copy(widget.session.userCode, 'Código copiado.'),
-                    icon: const Icon(Icons.copy, size: 20),
+                  const SizedBox(height: 16),
+                  Text(
+                    widget.browser
+                        ? (confirmed
+                              ? 'Acceso confirmado'
+                              : 'Iniciar sesión en el navegador')
+                        : 'Código de dispositivo',
+                    style: theme.textTheme.titleMedium,
                   ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 11,
-                  vertical: 9,
-                ),
-                decoration: BoxDecoration(
-                  color: theme.colorScheme.surfaceContainerHighest,
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Icon(
-                      Icons.security_outlined,
-                      size: 18,
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 9),
-                    Expanded(
-                      child: Text(
-                        'Primero, en ChatGPT abre Configuración > Seguridad y habilita el acceso mediante código de dispositivo.',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
+                  if (!widget.browser) ...[
+                    const SizedBox(height: 9),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Flexible(
+                          child: SelectableText(
+                            widget.session.userCode,
+                            textAlign: TextAlign.center,
+                            textDirection: TextDirection.ltr,
+                            style: theme.textTheme.headlineLarge?.copyWith(
+                              fontFamily: 'DeviceCodeMono',
+                              fontWeight: FontWeight.w400,
+                              fontFeatures: const [FontFeature.disable('liga')],
+                              color: theme.colorScheme.primary,
+                            ),
+                          ),
                         ),
+                        const SizedBox(width: 8),
+                        IconButton(
+                          tooltip: 'Copiar código',
+                          onPressed: () =>
+                              _copy(widget.session.userCode, 'Código copiado.'),
+                          icon: const Icon(Icons.copy, size: 20),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 11,
+                        vertical: 9,
+                      ),
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.surfaceContainerHighest,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(
+                            Icons.security_outlined,
+                            size: 18,
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                          const SizedBox(width: 9),
+                          Expanded(
+                            child: Text(
+                              'Primero, en ChatGPT abre Configuración > Seguridad y habilita el acceso mediante código de dispositivo.',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 12),
-              Text(
-                '1. Copia el código.  2. Inicia sesión con la cuenta que quieres vincular.  '
-                '3. Ingresa el código, confirma el acceso y regresa aquí.',
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(height: 12),
-            ],
-            if (widget.browser && _codeSession == null)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 12),
-                child: Text(
-                  'Completa el acceso en la página oficial de OpenAI. Esta ventana se actualizará automáticamente al terminar.',
-                  textAlign: TextAlign.center,
-                ),
-              ),
-            if (_codeSession != null) ...[
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 12),
-                child: Text(
-                  'Inicia sesión en la página oficial de Claude con la cuenta que quieres vincular. '
-                  'Esta ventana se actualizará automáticamente al terminar; si la página te muestra un código, pégalo aquí.',
-                  textAlign: TextAlign.center,
-                ),
-              ),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: authorizationCode,
-                      enabled: !confirmed && !submittingCode,
-                      decoration: const InputDecoration(
-                        labelText: 'Código de autorización',
-                        isDense: true,
-                      ),
-                      style: const TextStyle(fontFamily: 'monospace'),
-                      onSubmitted: (_) => unawaited(_submitCode()),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  FilledButton.tonal(
-                    onPressed: confirmed || submittingCode
-                        ? null
-                        : () => unawaited(_submitCode()),
-                    child: const Text('Enviar código'),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 14),
-            ],
-            Align(
-              alignment: Alignment.centerLeft,
-              child: Text(
-                '¿No se abrió el navegador? Copia el enlace:',
-                style: theme.textTheme.labelMedium,
-              ),
-            ),
-            const SizedBox(height: 5),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.fromLTRB(10, 7, 3, 7),
-              decoration: BoxDecoration(
-                border: Border.all(color: theme.colorScheme.outlineVariant),
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: SelectableText(
-                      widget.session.verificationUrl,
+                    const SizedBox(height: 12),
+                    Text(
+                      '1. Copia el código.  2. Inicia sesión con la cuenta que quieres vincular.  '
+                      '3. Ingresa el código, confirma el acceso y regresa aquí.',
+                      textAlign: TextAlign.center,
                       style: theme.textTheme.bodySmall?.copyWith(
-                        fontFamily: 'monospace',
+                        color: theme.colorScheme.onSurfaceVariant,
                       ),
                     ),
+                    const SizedBox(height: 12),
+                  ],
+                  if (widget.browser)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 12),
+                      child: Text(
+                        'Completa el acceso en la página oficial de OpenAI. Esta ventana se actualizará automáticamente al terminar.',
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      '¿No se abrió el navegador? Copia el enlace:',
+                      style: theme.textTheme.labelMedium,
+                    ),
                   ),
-                  IconButton(
-                    tooltip: 'Copiar enlace',
-                    onPressed: () => _copy(
+                  const SizedBox(height: 5),
+                  _CopyableUrlBox(
+                    url: widget.session.verificationUrl,
+                    copyTooltip: 'Copiar enlace',
+                    onCopy: () => _copy(
                       widget.session.verificationUrl,
                       'Enlace copiado.',
                     ),
-                    icon: const Icon(Icons.copy, size: 18),
                   ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 14),
-            Wrap(
-              alignment: WrapAlignment.center,
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                if (!widget.browser)
-                  OutlinedButton.icon(
-                    onPressed: () =>
-                        _copy(widget.session.userCode, 'Código copiado.'),
-                    icon: const Icon(Icons.copy, size: 17),
-                    label: const Text('Copiar código'),
+                  const SizedBox(height: 14),
+                  Wrap(
+                    alignment: WrapAlignment.center,
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      if (!widget.browser)
+                        OutlinedButton.icon(
+                          onPressed: () =>
+                              _copy(widget.session.userCode, 'Código copiado.'),
+                          icon: const Icon(Icons.copy, size: 17),
+                          label: const Text('Copiar código'),
+                        ),
+                      FilledButton.icon(
+                        onPressed: confirmed ? null : _openBrowser,
+                        icon: const Icon(Icons.open_in_new, size: 17),
+                        label: const Text('Abrir navegador'),
+                      ),
+                    ],
                   ),
-                FilledButton.icon(
-                  onPressed: confirmed ? null : _openBrowser,
-                  icon: const Icon(Icons.open_in_new, size: 17),
-                  label: const Text('Abrir navegador'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 18),
-            if (waiting)
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-                  SizedBox(width: 10),
-                  Flexible(
-                    child: Text(
-                      confirmed
-                          ? 'Acceso confirmado. Guardando la vinculación…'
-                          : 'Esperando confirmación de $_productName…',
+                  const SizedBox(height: 18),
+                  if (waiting)
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                        const SizedBox(width: 10),
+                        Flexible(
+                          child: Text(
+                            confirmed
+                                ? 'Acceso confirmado. Guardando la vinculación…'
+                                : 'Esperando confirmación de $_productName…',
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
+                  if (error != null) ...[
+                    if (waiting) const SizedBox(height: 10),
+                    _AuthErrorCard(
+                      message: error!,
+                      actionUrl: errorActionUrl,
+                      onCopyUrl: errorActionUrl == null
+                          ? null
+                          : () => _copy(
+                              errorActionUrl!,
+                              'Enlace de verificación copiado.',
+                            ),
+                      onOpenUrl: errorActionUrl == null
+                          ? null
+                          : () => unawaited(_openActionUrl(errorActionUrl!)),
+                    ),
+                  ],
                 ],
               ),
-            if (error != null)
-              Text(error!, style: TextStyle(color: theme.colorScheme.error)),
-          ],
-        ),
       ),
       actions: [
         TextButton(
           onPressed: closing
               ? null
-              : confirmed
-              ? (error == null ? null : () => Navigator.pop(context))
+              : confirmed || !waiting
+              ? (confirmed && error == null
+                    ? null
+                    : () => Navigator.pop(context))
               : _cancel,
-          child: Text(confirmed && error != null ? 'Cerrar' : 'Cancelar'),
+          child: Text(
+            (confirmed || !waiting) && error != null ? 'Cerrar' : 'Cancelar',
+          ),
         ),
       ],
     );
   }
+}
+
+class _AuthStepCard extends StatelessWidget {
+  const _AuthStepCard({
+    required this.stepNumber,
+    required this.title,
+    required this.subtitle,
+    required this.child,
+  });
+
+  final int stepNumber;
+  final String title;
+  final String subtitle;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainer,
+        border: Border.all(color: theme.colorScheme.outlineVariant),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Container(
+                width: 22,
+                height: 22,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.primary,
+                  shape: BoxShape.circle,
+                ),
+                child: Text(
+                  '$stepNumber',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: theme.colorScheme.onPrimary,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(child: Text(title, style: theme.textTheme.titleSmall)),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            subtitle,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 10),
+          child,
+        ],
+      ),
+    );
+  }
+}
+
+class _CopyableUrlBox extends StatelessWidget {
+  const _CopyableUrlBox({
+    required this.url,
+    required this.copyTooltip,
+    required this.onCopy,
+  });
+
+  final String url;
+  final String copyTooltip;
+  final VoidCallback onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(10, 6, 4, 6),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surface,
+        border: Border.all(color: theme.colorScheme.outlineVariant),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 68),
+              child: SingleChildScrollView(
+                primary: false,
+                child: SelectableText(
+                  url,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    fontFamily: 'monospace',
+                  ),
+                ),
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: copyTooltip,
+            onPressed: onCopy,
+            icon: const Icon(Icons.copy, size: 18),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AuthErrorCard extends StatelessWidget {
+  const _AuthErrorCard({
+    required this.message,
+    this.actionUrl,
+    this.onCopyUrl,
+    this.onOpenUrl,
+  });
+
+  final String message;
+  final String? actionUrl;
+  final VoidCallback? onCopyUrl;
+  final VoidCallback? onOpenUrl;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainer,
+        border: Border.all(
+          color: theme.colorScheme.error.withValues(alpha: .55),
+        ),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(
+                Icons.error_outline,
+                size: 18,
+                color: theme.colorScheme.error,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  message,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.error,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (actionUrl != null) ...[
+            const SizedBox(height: 10),
+            Text('Enlace de verificación', style: theme.textTheme.labelMedium),
+            const SizedBox(height: 6),
+            _CopyableUrlBox(
+              url: actionUrl!,
+              copyTooltip: 'Copiar enlace de verificación',
+              onCopy: onCopyUrl ?? () {},
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.icon(
+                  onPressed: onCopyUrl,
+                  icon: const Icon(Icons.copy, size: 17),
+                  label: const Text('Copiar enlace'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: onOpenUrl,
+                  icon: const Icon(Icons.open_in_new, size: 17),
+                  label: const Text('Abrir navegador'),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+String? _validHttpsUrl(String? raw) {
+  final value = raw?.trim();
+  if (value == null || value.isEmpty) return null;
+  final uri = Uri.tryParse(value);
+  return uri != null && uri.scheme == 'https' ? value : null;
 }
 
 class _ShareEditor {

@@ -467,6 +467,195 @@ void main() {
       QuotaResetAnchorConfidence.estimated,
     );
   });
+
+  test('one percent remaining counts as exhausted and blocks matching 5h', () {
+    for (final used in [99.0, 99.44, 100.0]) {
+      final short = const AccountQuotaWindow(
+        limitId: 'codex',
+        windowType: 'primary',
+        usedPercent: 0,
+        windowDurationMinutes: 300,
+      );
+      final weekly = AccountQuotaWindow(
+        limitId: 'codex',
+        windowType: 'secondary',
+        usedPercent: used,
+        windowDurationMinutes: 10080,
+      );
+      final account = _quotaAccount([short, weekly]);
+      expect(weekly.isExhausted, isTrue, reason: 'used=$used');
+      expect(account.blockingWindowFor(short), same(weekly));
+      expect(account.hasExhaustedQuota, isTrue);
+      expect(account.hasWeeklyLimitReached, isTrue);
+      expect(account.status, AccountStatus.quotaExhausted);
+      expect(account.operationalAvailablePercent, 0);
+      expect(account.isReady, isFalse);
+    }
+
+    final twoPercent = const AccountQuotaWindow(
+      limitId: 'codex',
+      windowType: 'secondary',
+      usedPercent: 98,
+      windowDurationMinutes: 10080,
+    );
+    final short = const AccountQuotaWindow(
+      limitId: 'codex',
+      windowType: 'primary',
+      usedPercent: 0,
+      windowDurationMinutes: 300,
+    );
+    final available = _quotaAccount([short, twoPercent]);
+    expect(twoPercent.isExhausted, isFalse);
+    expect(available.blockingWindowFor(short), isNull);
+    expect(available.status, AccountStatus.available);
+    expect(available.operationalAvailablePercent, 2);
+    expect(available.isReady, isTrue);
+  });
+
+  test(
+    'antigravity availability and reset are governed by its primary Gemini pool',
+    () {
+      final geminiReset = DateTime.utc(2026, 12, 15, 12);
+      final earlierThirdPartyReset = DateTime.utc(2026, 12, 14, 1);
+      final geminiShort = AccountQuotaWindow(
+        limitId: 'antigravity',
+        limitName: 'Gemini',
+        windowType: 'primary',
+        usedPercent: 10,
+        windowDurationMinutes: 300,
+        resetsAt: geminiReset,
+      );
+      const geminiWeekly = AccountQuotaWindow(
+        limitId: 'antigravity',
+        limitName: 'Gemini',
+        windowType: 'secondary',
+        usedPercent: 20,
+        windowDurationMinutes: 10080,
+      );
+      final thirdPartyShort = AccountQuotaWindow(
+        limitId: 'antigravity-3p',
+        limitName: 'Claude y GPT',
+        windowType: 'primary',
+        usedPercent: 0,
+        windowDurationMinutes: 300,
+        resetsAt: earlierThirdPartyReset,
+      );
+      const thirdPartyWeekly = AccountQuotaWindow(
+        limitId: 'antigravity-3p',
+        limitName: 'Claude y GPT',
+        windowType: 'secondary',
+        usedPercent: 99.44,
+        windowDurationMinutes: 10080,
+      );
+      final partial = _quotaAccount([
+        geminiShort,
+        geminiWeekly,
+        thirdPartyShort,
+        thirdPartyWeekly,
+      ], toolKey: 'agy-cli');
+
+      expect(partial.status, AccountStatus.available);
+      expect(partial.isReady, isTrue);
+      expect(partial.hasExhaustedQuota, isFalse);
+      expect(partial.hasWeeklyLimitReached, isFalse);
+      expect(partial.hasPartiallyExhaustedQuota, isTrue);
+      expect(partial.operationalAvailablePercent, 80);
+      expect(partial.nextResetAt, geminiReset);
+      expect(
+        partial.blockingWindowFor(thirdPartyShort),
+        same(thirdPartyWeekly),
+      );
+      expect(partial.blockingWindowFor(geminiShort), isNull);
+
+      final geminiLowerThanThirdParty = _quotaAccount([
+        geminiShort,
+        const AccountQuotaWindow(
+          limitId: 'antigravity',
+          limitName: 'Gemini',
+          windowType: 'secondary',
+          usedPercent: 55,
+          windowDurationMinutes: 10080,
+        ),
+        thirdPartyShort,
+        const AccountQuotaWindow(
+          limitId: 'antigravity-3p',
+          limitName: 'Claude y GPT',
+          windowType: 'secondary',
+          usedPercent: 0,
+          windowDurationMinutes: 10080,
+        ),
+      ], toolKey: 'agy-cli');
+
+      expect(geminiLowerThanThirdParty.status, AccountStatus.available);
+      expect(geminiLowerThanThirdParty.operationalAvailablePercent, 45);
+      expect(geminiLowerThanThirdParty.nextResetAt, geminiReset);
+
+      const exhaustedGeminiWeekly = AccountQuotaWindow(
+        limitId: 'antigravity',
+        limitName: 'Gemini',
+        windowType: 'secondary',
+        usedPercent: 99,
+        windowDurationMinutes: 10080,
+      );
+      final geminiExhausted = _quotaAccount([
+        geminiShort,
+        exhaustedGeminiWeekly,
+        thirdPartyShort,
+        const AccountQuotaWindow(
+          limitId: 'antigravity-3p',
+          limitName: 'Claude y GPT',
+          windowType: 'secondary',
+          usedPercent: 0,
+          windowDurationMinutes: 10080,
+        ),
+      ], toolKey: 'agy-cli');
+
+      expect(geminiExhausted.status, AccountStatus.quotaExhausted);
+      expect(geminiExhausted.isReady, isFalse);
+      expect(geminiExhausted.hasExhaustedQuota, isTrue);
+      expect(geminiExhausted.hasWeeklyLimitReached, isTrue);
+      expect(geminiExhausted.hasPartiallyExhaustedQuota, isFalse);
+      expect(geminiExhausted.operationalAvailablePercent, 0);
+      expect(
+        geminiExhausted.blockingWindowFor(geminiShort),
+        same(exhaustedGeminiWeekly),
+      );
+      expect(geminiExhausted.blockingWindowFor(thirdPartyShort), isNull);
+    },
+  );
+
+  test('claude auxiliary model cap does not exhaust the primary pool', () {
+    const primaryShort = AccountQuotaWindow(
+      limitId: 'claude',
+      windowType: 'primary',
+      usedPercent: 10,
+      windowDurationMinutes: 300,
+    );
+    const primaryWeekly = AccountQuotaWindow(
+      limitId: 'claude',
+      windowType: 'secondary',
+      usedPercent: 40,
+      windowDurationMinutes: 10080,
+    );
+    const opusWeekly = AccountQuotaWindow(
+      limitId: 'claude-opus',
+      limitName: 'Opus',
+      windowType: 'secondary',
+      usedPercent: 100,
+      windowDurationMinutes: 10080,
+    );
+    final account = _quotaAccount([
+      primaryShort,
+      primaryWeekly,
+      opusWeekly,
+    ], toolKey: 'claude-cli');
+
+    expect(account.status, AccountStatus.available);
+    expect(account.isReady, isTrue);
+    expect(account.hasExhaustedQuota, isFalse);
+    expect(account.hasPartiallyExhaustedQuota, isTrue);
+    expect(account.operationalAvailablePercent, 60);
+  });
 }
 
 Account _account() => Account(
@@ -480,11 +669,11 @@ Account _account() => Account(
   resetCredits: null,
 );
 
-Profile _profile() => const Profile(
+Profile _profile({String toolKey = 'codex'}) => Profile(
   id: 'profile-id',
-  toolKey: 'codex',
+  toolKey: toolKey,
   profileName: 'team',
-  commandName: 'codex-team',
+  commandName: '$toolKey-team',
   displayName: 'Team',
   profileHome: '/profiles/team',
   source: ProfileSource.multiCli,
@@ -513,8 +702,11 @@ AccountMetadata _metadata({
   paymentMethodLabel: '',
 );
 
-Account _quotaAccount(List<AccountQuotaWindow> windows) => Account(
-  profile: _profile(),
+Account _quotaAccount(
+  List<AccountQuotaWindow> windows, {
+  String toolKey = 'codex',
+}) => Account(
+  profile: _profile(toolKey: toolKey),
   metadata: null,
   costShares: const [],
   currentCheck: AccountUsageCheck(

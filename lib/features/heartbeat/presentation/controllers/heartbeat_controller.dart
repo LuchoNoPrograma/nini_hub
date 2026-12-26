@@ -127,7 +127,7 @@ final class HeartbeatController extends Notifier<HeartbeatPresentationState> {
     HeartbeatProfileNotFoundFailure() =>
       'El perfil ya no está disponible en este equipo.',
     HeartbeatUnsupportedProviderFailure() =>
-      'El heartbeat sólo está disponible para Codex.',
+      'Esta herramienta no admite heartbeat.',
     HeartbeatProfileUnavailableFailure() =>
       'La cuenta debe estar disponible y vinculada.',
     HeartbeatAppliedFailure(progress: HeartbeatAppliedProgress.usageRead) =>

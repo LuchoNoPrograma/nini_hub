@@ -75,11 +75,7 @@ void main() {
           final body = find.byKey(const ValueKey('settings-preview-body'));
           final label = find.byKey(const ValueKey('settings-preview-label'));
           await tester.tap(
-            find.widgetWithText(DropdownButtonFormField<String>, 'Tema'),
-          );
-          await tester.pumpAndSettle();
-          await tester.tap(
-            find.text(brightness == Brightness.dark ? 'Oscuro' : 'Claro').last,
+            find.text(brightness == Brightness.dark ? 'Oscuro' : 'Claro'),
           );
           await tester.pumpAndSettle();
           final preview = tester.widget<Container>(
@@ -89,9 +85,12 @@ void main() {
             (preview.decoration! as BoxDecoration).color,
             buildTheme(.9).colorScheme.surface,
           );
-          await tester.tap(
-            find.widgetWithText(DropdownButtonFormField<String>, 'Tipografía'),
+          final font = find.widgetWithText(
+            DropdownButtonFormField<String>,
+            'Tipografía',
           );
+          await tester.ensureVisible(font);
+          await tester.tap(font);
           await tester.pumpAndSettle();
           await tester.tap(find.text('Noto Sans').last);
           await tester.pumpAndSettle();
@@ -149,12 +148,25 @@ void main() {
           await tester.pumpAndSettle();
           expect(tester.widget<Slider>(slider).value, .9);
           await chooseSize(.8);
+          Future<void> openSection(String name) async {
+            await tester.tap(find.byKey(ValueKey('settings-section-$name')));
+            await tester.pumpAndSettle();
+          }
+
+          await openSection('cycles');
           final times = find.byKey(const Key('heartbeat-times'));
           await tester.ensureVisible(times);
           await tester.enterText(times, '25:00');
+          await openSection('terminal');
           await tester.tap(find.text('Guardar'));
           await tester.pumpAndSettle();
           expect(store.saveCalls, 0);
+          // Saving from another section opens the one with the error, once.
+          expect(
+            find.byKey(const Key('settings-schedule-error')),
+            findsOneWidget,
+          );
+          expect(find.byKey(const Key('settings-failure')), findsNothing);
           expect(find.byType(AlertDialog), findsOneWidget);
           await tester.ensureVisible(times);
           await tester.enterText(times, '08:30, 19:15');
@@ -174,11 +186,10 @@ void main() {
           await tester.pumpAndSettle();
           expect(tester.widget<Slider>(slider).value, .8);
           expect(textSize(body), closeTo(9.6, .00001));
-          final frequency = find.byType(DropdownButtonFormField<bool>);
-          await tester.ensureVisible(frequency);
-          await tester.tap(frequency);
-          await tester.pumpAndSettle();
-          await tester.tap(find.text('Repetir por intervalo').last);
+          await openSection('cycles');
+          final repeat = find.text('Repetir por intervalo');
+          await tester.ensureVisible(repeat);
+          await tester.tap(repeat);
           await tester.pumpAndSettle();
           final interval = find.byKey(const Key('heartbeat-interval'));
           await tester.ensureVisible(interval);

@@ -13,11 +13,12 @@ abstract interface class UsageProvider {
 /// Spends one quota reset of the account behind [profile].
 ///
 /// [attemptId] identifies one user decision: sending it again must never spend
-/// a second credit.
+/// a second credit. [creditId] picks the credit; without it the provider does.
 abstract interface class UsageResetCreditConsumer {
   Future<ResetCreditOutcome> consume(
     Profile profile, {
     required String attemptId,
+    String? creditId,
   });
 }
 
@@ -26,6 +27,7 @@ abstract interface class UsageResetCreditActivityRecorder {
     required Profile profile,
     required ResetCreditOutcome? outcome,
     String? errorMessage,
+    bool automatic = false,
   });
 }
 

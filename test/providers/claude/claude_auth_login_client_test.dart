@@ -92,56 +92,120 @@ void main() {
     ]);
   });
 
-  test('renews a session through auth status in the profile', () async {
-    ClaudeProcessLaunch? launch;
+  test('renews a session through claude doctor in the profile', () async {
+    final launches = <ClaudeProcessLaunch>[];
     final client = ClaudeAuthLoginClient(
       processRunner: (value) async {
-        launch = value;
-        return const ClaudeProcessOutput(0, '{"loggedIn": true}');
+        launches.add(value);
+        return const ClaudeProcessOutput(0, 'Diagnostics complete');
       },
     );
 
-    expect(await client.renewSession(profile), isTrue);
-    expect(launch?.executable, 'nini-agents');
-    expect(launch?.arguments, [
+    final renewal = await client.renewSession(profile);
+    expect(renewal.loggedIn, isTrue);
+    expect(renewal.diagnostic, isNull);
+    expect(launches, hasLength(1));
+    expect(launches.single.executable, 'nini-agents');
+    expect(launches.single.arguments, [
       'exec',
       'claude-cli/luis',
       '--',
-      'auth',
-      'status',
-      '--json',
+      'doctor',
     ]);
-    expect(launch?.environment, {'MULTICLI_HOME': root.path});
+    expect(launches.single.environment, {'MULTICLI_HOME': root.path});
   });
 
-  test('session renewal reports an ended login and unknown outcomes', () async {
-    ClaudeAuthLoginClient runner(Future<ClaudeProcessOutput> Function() run) =>
-        ClaudeAuthLoginClient(processRunner: (_) => run());
+  test(
+    'session renewal falls back to auth status on doctor failure and sanitizes diagnostics',
+    () async {
+      final endedCalls = <List<String>>[];
+      final endedClient = ClaudeAuthLoginClient(
+        processRunner: (launch) async {
+          endedCalls.add(launch.arguments);
+          if (launch.arguments.last == 'doctor') {
+            return const ClaudeProcessOutput(1, '', 'not logged in');
+          }
+          return const ClaudeProcessOutput(1, '{"loggedIn": false}');
+        },
+      );
+      final ended = await endedClient.renewSession(profile);
+      expect(ended.loggedIn, isFalse);
+      expect(endedCalls, [
+        ['exec', 'claude-cli/luis', '--', 'doctor'],
+        ['exec', 'claude-cli/luis', '--', 'auth', 'status', '--json'],
+      ]);
 
-    expect(
-      await runner(
-        () async => const ClaudeProcessOutput(1, '{"loggedIn": false}'),
-      ).renewSession(profile),
-      isFalse,
+      final stderrClient = ClaudeAuthLoginClient(
+        processRunner: (launch) async {
+          if (launch.arguments.last == 'doctor') {
+            return ClaudeProcessOutput(
+              1,
+              '',
+              'Error in ${profile.profileHome}: token sk-ant-secret123456 failed',
+            );
+          }
+          return const ClaudeProcessOutput(1, 'error: unknown option');
+        },
+      );
+      final stderrFailure = await stderrClient.renewSession(profile);
+      expect(stderrFailure.loggedIn, isNull);
+      expect(stderrFailure.diagnostic, contains('código 1:'));
+      expect(stderrFailure.diagnostic, contains('[perfil]'));
+      expect(stderrFailure.diagnostic, isNot(contains(profile.profileHome)));
+      expect(stderrFailure.diagnostic, isNot(contains('sk-ant-secret123456')));
+
+      var timeoutCalls = 0;
+      final timedOut = await ClaudeAuthLoginClient(
+        processRunner: (_) async {
+          timeoutCalls++;
+          throw TimeoutException('doctor');
+        },
+      ).renewSession(profile);
+      expect(timeoutCalls, 1);
+      expect(timedOut.loggedIn, isNull);
+      expect(timedOut.diagnostic, contains('Tiempo de espera agotado'));
+
+      var missingCalls = 0;
+      final missing = await ClaudeAuthLoginClient(
+        processRunner: (_) async {
+          missingCalls++;
+          throw const ProcessException('nini-agents', [], 'not found');
+        },
+      ).renewSession(profile);
+      expect(missingCalls, 1);
+      expect(missing.loggedIn, isNull);
+      expect(missing.diagnostic, contains('No se pudo ejecutar nini-agents'));
+    },
+  );
+
+  test('buildProcessEnvironment ensures ~/.local/bin is in POSIX PATH', () {
+    final enriched = ClaudeAuthLoginClient.buildProcessEnvironment(
+      const {'MULTICLI_HOME': '/profiles'},
+      isWindows: false,
+      baseEnvironment: const {
+        'HOME': '/home/tester',
+        'PATH': '/usr/local/bin:/usr/bin',
+      },
     );
-    expect(
-      await runner(
-        () async => const ClaudeProcessOutput(1, 'error: unknown option'),
-      ).renewSession(profile),
-      isNull,
+    expect(enriched['MULTICLI_HOME'], '/profiles');
+    expect(enriched['PATH'], '/home/tester/.local/bin:/usr/local/bin:/usr/bin');
+
+    final alreadyPresent = ClaudeAuthLoginClient.buildProcessEnvironment(
+      const {'MULTICLI_HOME': '/profiles'},
+      isWindows: false,
+      baseEnvironment: const {
+        'HOME': '/home/tester',
+        'PATH': '/home/tester/.local/bin:/usr/bin',
+      },
     );
-    expect(
-      await runner(
-        () async => throw TimeoutException('auth status'),
-      ).renewSession(profile),
-      isNull,
+    expect(alreadyPresent, const {'MULTICLI_HOME': '/profiles'});
+
+    final windows = ClaudeAuthLoginClient.buildProcessEnvironment(
+      const {'MULTICLI_HOME': r'C:\profiles'},
+      isWindows: true,
+      baseEnvironment: const {'HOME': '/home/tester', 'PATH': '/usr/bin'},
     );
-    expect(
-      await runner(
-        () async => throw const ProcessException('nini-agents', []),
-      ).renewSession(profile),
-      isNull,
-    );
+    expect(windows, const {'MULTICLI_HOME': r'C:\profiles'});
   });
 
   test('a login that did not stick in the profile is reported', () async {
@@ -348,6 +412,9 @@ final class _FakeCodeSession implements AccountAuthorizationCodeSession {
 
   @override
   String get userCode => '';
+
+  @override
+  bool get opensBrowserItself => true;
 
   @override
   Future<void> submitAuthorizationCode(String code) async {}

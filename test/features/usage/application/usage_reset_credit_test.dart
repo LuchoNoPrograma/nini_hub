@@ -22,6 +22,22 @@ void main() {
     },
   );
 
+  test('an automatic caller chooses the credit and the attempt', () async {
+    final fixture = _Fixture([_profile()]);
+
+    await fixture.useCase()(
+      'primary',
+      attemptId: 'own',
+      creditId: 'credit-1',
+      automatic: true,
+    );
+
+    expect(fixture.events, [
+      'consume:primary:own:credit-1',
+      'log:primary:reset:automatic',
+    ]);
+  });
+
   test('a tool without resets is refused before anything is sent', () async {
     final fixture = _Fixture([_profile(toolKey: 'claude-cli')]);
 
@@ -98,8 +114,11 @@ final class _Fixture
   Future<ResetCreditOutcome> consume(
     Profile profile, {
     required String attemptId,
+    String? creditId,
   }) async {
-    events.add('consume:${profile.id}:$attemptId');
+    events.add(
+      'consume:${profile.id}:$attemptId${creditId == null ? '' : ':$creditId'}',
+    );
     if (failure case final failure?) throw failure;
     return ResetCreditOutcome.reset;
   }
@@ -109,12 +128,13 @@ final class _Fixture
     required Profile profile,
     required ResetCreditOutcome? outcome,
     String? errorMessage,
+    bool automatic = false,
   }) async {
     if (logFails) throw StateError('log unavailable');
     events.add(
       outcome == null
           ? 'log:${profile.id}:error:$errorMessage'
-          : 'log:${profile.id}:${outcome.name}',
+          : 'log:${profile.id}:${outcome.name}${automatic ? ':automatic' : ''}',
     );
   }
 }

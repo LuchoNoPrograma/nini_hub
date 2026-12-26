@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:nini_hub/features/profiles/domain/profile.dart';
 import 'package:nini_hub/features/usage/domain/usage.dart';
+import 'package:nini_hub/providers/claude/claude_reported_usage.dart';
 import 'package:path/path.dart' as p;
 
 final class ClaudeHttpResponse {
@@ -13,10 +14,22 @@ final class ClaudeHttpResponse {
   final String body;
 }
 
+/// Result of asking Claude Code to check and renew a profile's session.
+final class ClaudeSessionRenewalResult {
+  const ClaudeSessionRenewalResult({this.loggedIn, this.diagnostic});
+
+  /// Whether Claude Code still reports a login, or null when the check could
+  /// not determine it.
+  final bool? loggedIn;
+
+  /// Short sanitized diagnostic when the renewal check failed or did not run.
+  final String? diagnostic;
+}
+
 /// Lets Claude Code check its own session, which renews an expired access
-/// token. Returns whether Claude Code still reports a login, or null when the
-/// check could not run.
-typedef ClaudeSessionRenewal = Future<bool?> Function(Profile profile);
+/// token.
+typedef ClaudeSessionRenewal =
+    Future<ClaudeSessionRenewalResult> Function(Profile profile);
 
 typedef ClaudeHttpGet =
     Future<ClaudeHttpResponse> Function(
@@ -81,15 +94,23 @@ class ClaudeUsageClient {
       'La sesión de Claude terminó y no se puede renovar. Vuelve a vincular la cuenta.',
     );
 
-    var credentials = _readCredentials(profile.profileHome);
+    // A one-year token cannot read `/api/oauth/usage`, and the stored login is
+    // not the credential in use: show what Claude Code itself last reported.
+    if (ClaudeReportedUsage.usesLongLivedToken(profile)) {
+      return _reportedUsage(profile, started);
+    }
+
+    var credentials = _readCredentials(profile);
     if (credentials == null) return unlinked();
     if (credentials.accessExpired(_now())) {
       if (!credentials.renewable(_now())) return sessionEnded();
       final renew = renewSession;
+      String? renewalDiagnostic;
       if (renew != null) {
-        final loggedIn = await renew(profile);
-        if (loggedIn == false) return sessionEnded();
-        credentials = _readCredentials(profile.profileHome);
+        final renewal = await renew(profile);
+        if (renewal.loggedIn == false) return sessionEnded();
+        renewalDiagnostic = renewal.diagnostic?.trim();
+        credentials = _readCredentials(profile);
         if (credentials == null) return unlinked();
         if (credentials.accessExpired(_now()) &&
             !credentials.renewable(_now())) {
@@ -99,10 +120,14 @@ class ClaudeUsageClient {
       if (credentials.accessExpired(_now())) {
         // The session is still valid but Claude Code did not renew it yet;
         // the automatic refresh tries again later.
+        const baseMessage =
+            'Claude Code aún no renovó el acceso de este perfil; se reintentará.';
         return failure(
           UsageRefreshStatus.unavailable,
           'TOKEN_REFRESHABLE',
-          'Claude Code aún no renovó el acceso de este perfil; se reintentará.',
+          renewalDiagnostic == null || renewalDiagnostic.isEmpty
+              ? baseMessage
+              : '$baseMessage ($renewalDiagnostic)',
         );
       }
     }
@@ -189,6 +214,78 @@ class ClaudeUsageClient {
     }
   }
 
+  /// Reads the limits that the Claude Code status line saved for [profile].
+  /// It never contacts Claude and never reads the token.
+  UsageSnapshot _reportedUsage(Profile profile, DateTime started) {
+    final root = ClaudeReportedUsage.configRoot(profile);
+    Map<String, dynamic> read(String name) {
+      try {
+        return _decode(File(p.join(root, name)).readAsStringSync());
+      } on FormatException {
+        return const {};
+      } on FileSystemException {
+        return const {};
+      }
+    }
+
+    DateTime? instant(Object? seconds) => seconds is num && seconds > 0
+        ? DateTime.fromMillisecondsSinceEpoch(
+            (seconds * 1000).round(),
+            isUtc: true,
+          )
+        : null;
+
+    final reported = read(ClaudeReportedUsage.fileName);
+    final observedAt = instant(reported['observed_at']);
+    var restarted = false;
+    UsageQuotaWindow? window(String key, String type, int minutes) {
+      final raw = _map(reported[key]);
+      final used = raw['used_percentage'];
+      final resetsAt = instant(raw['resets_at']);
+      if (used is! num || resetsAt == null) return null;
+      // A window that ended is idle until Claude Code reports a new one.
+      final ended = !resetsAt.isAfter(started);
+      restarted = restarted || ended;
+      return UsageQuotaWindow(
+        limitId: 'claude',
+        windowType: type,
+        usedPercent: ended ? 0 : used.toDouble(),
+        windowDurationMinutes: minutes,
+        resetsAt: ended ? null : resetsAt,
+      );
+    }
+
+    final windows = [
+      ?window('five_hour', 'primary', primaryMinutes),
+      ?window('seven_day', 'secondary', weeklyMinutes),
+    ];
+    final email = _map(read('.claude.json')['oauthAccount'])['emailAddress'];
+    return UsageSnapshot(
+      status: windows.isEmpty
+          ? UsageRefreshStatus.partial
+          : UsageRefreshStatus.success,
+      startedAt: started,
+      completedAt: _now(),
+      planType: _readCredentials(profile)?.subscriptionType,
+      accountEmail: email is String && email.isNotEmpty ? email : null,
+      errorCode: UsageSnapshot.longLivedTokenCode,
+      errorMessage: windows.isEmpty || observedAt == null
+          ? 'Token de un año · usa Claude para ver el consumo'
+          : restarted
+          ? 'Token de un año · ventana reiniciada, sin uso nuevo visto'
+          : 'Token de un año · consumo del ${_shortDateTime(observedAt)}',
+      rateLimitsReadSucceeded: windows.isNotEmpty,
+      windows: windows,
+    );
+  }
+
+  static String _shortDateTime(DateTime instant) {
+    final local = instant.toLocal();
+    String two(int value) => value.toString().padLeft(2, '0');
+    return '${two(local.day)}/${two(local.month)} '
+        '${two(local.hour)}:${two(local.minute)}';
+  }
+
   /// Maps `/api/oauth/usage` onto the same primary/weekly windows as Codex.
   static List<UsageQuotaWindow> parseWindows(Map<String, dynamic> json) {
     UsageQuotaWindow? window(
@@ -251,35 +348,71 @@ class ClaudeUsageClient {
 
   DateTime _now() => (now?.call() ?? DateTime.now()).toUtc();
 
-  static _ClaudeCredentials? _readCredentials(String profileHome) {
+  static _ClaudeCredentials? _readCredentials(Profile profile) {
+    final profileHome = profile.profileHome;
+    final root = p.join(profileHome, '.credentials.json');
     // A regular file in the runtime is a credential Claude Code replaced
     // after an `exec` that Nini Agents has not reconciled yet: it is newer.
     final pending = p.join(profileHome, '.runtime', '.credentials.json');
-    // Schema-v2 profiles keep credentials under auth/; legacy ones at the root.
-    for (final path in [
-      if (!FileSystemEntity.isLinkSync(pending)) pending,
-      p.join(profileHome, 'auth', '.credentials.json'),
-      p.join(profileHome, '.credentials.json'),
-    ]) {
-      final file = File(path);
+    final auth = p.join(profileHome, 'auth', '.credentials.json');
+    final isolated =
+        profile.kind == ProfileKind.isolated ||
+        File(p.join(profileHome, '.isolated')).existsSync();
+    // Isolated profiles point CLAUDE_CONFIG_DIR at the profile root directly;
+    // schema-v2 overlay profiles keep credentials under auth/ with pending
+    // updates in .runtime/.
+    final candidates = isolated
+        ? <({String path, bool authoritative})>[
+            (path: root, authoritative: true),
+            if (!FileSystemEntity.isLinkSync(pending))
+              (path: pending, authoritative: false),
+            (path: auth, authoritative: false),
+          ]
+        : <({String path, bool authoritative})>[
+            if (!FileSystemEntity.isLinkSync(pending))
+              (path: pending, authoritative: true),
+            (path: auth, authoritative: false),
+            (path: root, authoritative: false),
+          ];
+
+    for (final candidate in candidates) {
+      final file = File(candidate.path);
       if (!file.existsSync() || file.lengthSync() == 0) continue;
       try {
-        final oauth = _map(_decode(file.readAsStringSync())['claudeAiOauth']);
+        final decoded = _decode(file.readAsStringSync());
+        final rawOauth = decoded['claudeAiOauth'];
+        if (rawOauth is! Map) {
+          if (candidate.authoritative) return null;
+          continue;
+        }
+        final oauth = Map<String, dynamic>.from(rawOauth);
         final token = oauth['accessToken'];
+        final hasToken = token is String && token.isNotEmpty;
+        final refreshToken = oauth['refreshToken'];
+        final hasRefreshToken =
+            refreshToken is String && refreshToken.isNotEmpty;
         final loginEnded = oauth['loginEnded'];
-        final ended = loginEnded is String && loginEnded.isNotEmpty;
-        // A login Claude Code could not renew keeps its marker but no tokens.
-        if ((token is! String || token.isEmpty) && !ended) continue;
+        final rawExpiresAt = oauth['expiresAt'];
+        // Claude Code marks an unrenewable login with `loginEnded`, or clears
+        // both tokens and resets `expiresAt` to 0 when OAuth refresh fails.
+        final ended =
+            (loginEnded is String && loginEnded.isNotEmpty) ||
+            (!hasToken &&
+                !hasRefreshToken &&
+                rawExpiresAt is num &&
+                rawExpiresAt == 0);
+        if (!hasToken && !ended) {
+          if (candidate.authoritative) return null;
+          continue;
+        }
         DateTime? instant(Object? value) => value is num
             ? DateTime.fromMillisecondsSinceEpoch(value.toInt(), isUtc: true)
             : null;
-        final refreshToken = oauth['refreshToken'];
         return _ClaudeCredentials(
-          accessToken: token is String ? token : '',
-          hasRefreshToken: refreshToken is String && refreshToken.isNotEmpty,
-          expiresAt: instant(oauth['expiresAt']),
+          accessToken: hasToken ? token : '',
+          hasRefreshToken: hasRefreshToken,
+          expiresAt: instant(rawExpiresAt),
           refreshExpiresAt: instant(oauth['refreshTokenExpiresAt']),
-          // Claude Code marks a login it could not renew (e.g. `time_limit`).
           loginEnded: ended,
           subscriptionType: oauth['subscriptionType'] as String?,
         );

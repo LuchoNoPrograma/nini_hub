@@ -78,11 +78,12 @@ void main() {
     expect(find.text('0 ms'), findsNothing);
     expect(find.text('Cuota actualizada correctamente.'), findsOneWidget);
     final commandText = tester.widget<Text>(find.text(longCommand));
-    expect(commandText.maxLines, 2);
+    expect(commandText.maxLines, 1);
     expect(commandText.style?.fontWeight, FontWeight.w400);
     await tester.tap(find.text('Consultar cuenta de Sol'));
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('La sesión expiró.'), findsOneWidget);
+    // The failed row states its reason and the detail shows the whole output.
+    expect(find.text('La sesión expiró.'), findsNWidgets(2));
     expect(find.text('Código 1'), findsOneWidget);
 
     await tester.enterText(
@@ -337,8 +338,11 @@ void main() {
         completedAt: DateTime.utc(2026, 8, 22, 0, 0, 1),
       ),
     ]);
+    final database = AppDatabase(NativeDatabase.memory());
+    addTearDown(database.close);
     final container = ProviderContainer(
       overrides: [
+        databaseProvider.overrideWithValue(database),
         activityControllerProvider.overrideWith(
           () => ActivityController(
             observeActivityHistory: ObserveActivityHistory(

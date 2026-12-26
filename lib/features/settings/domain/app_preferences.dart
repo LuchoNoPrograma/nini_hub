@@ -12,6 +12,7 @@ final class AppPreferences {
     required this.weeklyKeepAliveEnabled,
     required this.keepTerminalOpenAfterExit,
     required this.profilesRoot,
+    this.spendExpiringResets = true,
     this.heartbeatSchedule = HeartbeatDailySchedule.continuous,
   });
 
@@ -38,6 +39,9 @@ final class AppPreferences {
   final bool weeklyKeepAliveEnabled;
   final bool keepTerminalOpenAfterExit;
   final String profilesRoot;
+
+  /// Whether quota resets are spent automatically shortly before they expire.
+  final bool spendExpiringResets;
   final HeartbeatDailySchedule heartbeatSchedule;
 
   AppPreferences normalizedForSave() => AppPreferences(
@@ -51,6 +55,7 @@ final class AppPreferences {
     weeklyKeepAliveEnabled: weeklyKeepAliveEnabled,
     keepTerminalOpenAfterExit: keepTerminalOpenAfterExit,
     profilesRoot: profilesRoot.trim(),
+    spendExpiringResets: spendExpiringResets,
     heartbeatSchedule: heartbeatSchedule.normalized(),
   );
 }

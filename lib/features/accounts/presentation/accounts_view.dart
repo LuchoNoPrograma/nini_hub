@@ -8,6 +8,7 @@ import 'package:nini_hub/core/formatters.dart';
 import 'package:nini_hub/core/widgets/app_primitives.dart';
 import 'package:nini_hub/features/accounts/application/account_management.dart';
 import 'package:nini_hub/features/accounts/domain/account.dart';
+import 'package:nini_hub/features/accounts/domain/account_failure.dart';
 import 'package:nini_hub/features/accounts/presentation/account_dialogs.dart';
 import 'package:nini_hub/features/accounts/presentation/accounts_quota_clock.dart';
 import 'package:nini_hub/features/accounts/presentation/controllers/accounts_controller.dart';
@@ -31,6 +32,10 @@ Future<void> showCreateProfileFlow(BuildContext context, WidgetRef ref) async {
   await showCreateProfileDialog(
     context,
     readError: () => ref.read(accountsControllerProvider).errorMessage,
+    readActionUrl: () {
+      final failure = ref.read(accountsControllerProvider).failure;
+      return failure is AccountAuthProviderFailure ? failure.actionUrl : null;
+    },
     create: (command) async {
       final method =
           profileProviderOrNull(command.toolKey)?.supportsAuthMethodChoice ==
@@ -851,18 +856,26 @@ class _AccountFilters extends StatelessWidget {
         selectedToolKey: state.query.toolKey,
         onChanged: controller.setProviderFilter,
       );
+      final textScale = MediaQuery.textScalerOf(context).scale(1);
+      final stackProviders = constraints.maxWidth < 980 * textScale;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
               Expanded(child: search),
-              const SizedBox(width: 10),
-              providers,
+              if (!stackProviders) ...[const SizedBox(width: 10), providers],
               const SizedBox(width: 10),
               SizedBox(width: 180, child: sort),
             ],
           ),
+          if (stackProviders) ...[
+            const SizedBox(height: 8),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: providers,
+            ),
+          ],
           const SizedBox(height: 8),
           filters,
         ],
@@ -1030,10 +1043,7 @@ class _AccountCardState extends State<AccountCard> {
   }
 
   Future<void> _startHeartbeat() async {
-    final confirmed = await showCodexHeartbeatConfirmation(
-      context,
-      widget.account,
-    );
+    final confirmed = await showHeartbeatConfirmation(context, widget.account);
     if (!confirmed || !mounted) return;
     final messenger = ScaffoldMessenger.of(context);
     try {
@@ -1252,7 +1262,10 @@ class _AccountCardState extends State<AccountCard> {
                               ],
                             ),
                           ),
-                        if (account.profile.toolKey == 'codex')
+                        if (profileProviderOrNull(
+                              account.profile.toolKey,
+                            )?.heartbeatModel !=
+                            null)
                           PopupMenuItem(
                             value: 'heartbeat',
                             enabled:
@@ -1370,7 +1383,9 @@ class _AccountCardState extends State<AccountCard> {
                     children: [
                       if (account.isDeactivated ||
                           account.currentCheck?.state !=
-                              AccountUsageState.success) ...[
+                              AccountUsageState.success ||
+                          account.currentIssue ==
+                              AccountUsageIssue.longLivedToken) ...[
                         const SizedBox(height: 2),
                         _StateLine(
                           account: account,
@@ -2089,7 +2104,8 @@ String _statusLabel(AccountStatus status, {bool plural = false}) =>
     };
 
 Color _stateColor(BuildContext context, Account account) =>
-    account.currentIssue == AccountUsageIssue.sessionPaused &&
+    (account.currentIssue == AccountUsageIssue.sessionPaused ||
+            account.currentIssue == AccountUsageIssue.longLivedToken) &&
         account.status == AccountStatus.quotaUnconfirmed
     ? Theme.of(context).colorScheme.onSurfaceVariant
     : _statusColor(context, account.status);
@@ -2098,6 +2114,9 @@ String _stateLabel(Account account) => switch (account.currentIssue) {
   AccountUsageIssue.sessionPaused
       when account.status == AccountStatus.quotaUnconfirmed =>
     'Sesión en pausa',
+  AccountUsageIssue.longLivedToken
+      when account.status == AccountStatus.quotaUnconfirmed =>
+    'Token de un año',
   AccountUsageIssue.credentialExpired => 'Credencial expirada',
   AccountUsageIssue.credentialInvalidated => 'Credencial revocada',
   // Network failures use the status label like every other case, so a card
@@ -2140,6 +2159,7 @@ String _stateDetail(Account account) {
       'La credencial expiró; vuelve a iniciar sesión',
     AccountUsageIssue.credentialInvalidated =>
       '${provider.displayName} revocó la credencial; vuelve a vincularla',
+    AccountUsageIssue.longLivedToken => check.errorMessage,
     AccountUsageIssue.partialMetadata =>
       account.currentWindows.isNotEmpty
           ? 'Se obtuvieron cuotas, pero faltan datos complementarios'
@@ -2150,6 +2170,9 @@ String _stateDetail(Account account) {
   };
   if (issueDetail != null) return issueDetail;
   if (account.currentIsUsable) {
+    if (account.hasPartiallyExhaustedQuota) {
+      return 'Un grupo alcanzó su límite; el resto sigue disponible';
+    }
     final count = account.visibleWindows.length;
     return '$count ${count == 1 ? 'ventana oficial' : 'ventanas oficiales'}';
   }

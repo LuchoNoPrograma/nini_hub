@@ -45,9 +45,13 @@ final class UsageQuotaWindow {
   final String? reachedType;
   final String? planType;
 
-  double? get remainingPercent => usedPercent == null
+  double? get remainingPercent => usedPercent == null || !usedPercent!.isFinite
       ? null
       : (100 - usedPercent!).clamp(0, 100).toDouble();
+
+  /// A quota displayed as 0% or 1% remaining is operationally exhausted.
+  bool get isExhausted =>
+      remainingPercent != null && remainingPercent!.round() <= 1;
 }
 
 final class UsageDailySnapshot {
@@ -81,6 +85,7 @@ final class UsageSnapshot {
     Iterable<UsageDailySnapshot> dailyUsage = const [],
     this.resetCredits = 0,
     this.nextCreditExpiry,
+    this.nextCreditId,
   }) : windows = List.unmodifiable(windows),
        dailyUsage = List.unmodifiable(dailyUsage);
 
@@ -98,7 +103,15 @@ final class UsageSnapshot {
   final int resetCredits;
   final DateTime? nextCreditExpiry;
 
+  /// Provider id of the credit that expires at [nextCreditExpiry]. It is only
+  /// valid for the reading that returned it and is never stored.
+  final String? nextCreditId;
+
   int get durationMs => completedAt.difference(startedAt).inMilliseconds;
+
+  /// Marks a profile that runs on a one-year token. Its quota is only what
+  /// Claude Code last reported while in use; it is never requested.
+  static const longLivedTokenCode = 'LONG_LIVED_TOKEN';
 }
 
 final class UsageAccountDay {
@@ -112,9 +125,13 @@ final class UsageAccountDay {
     required this.lowestRemaining,
     required this.resetCount,
     required this.renewalCount,
+    this.toolKey = '',
   });
 
   final String profileId;
+
+  /// Tool of the profile: several profiles can share one display name.
+  final String toolKey;
   final String displayName;
   final String email;
   final int tokens;

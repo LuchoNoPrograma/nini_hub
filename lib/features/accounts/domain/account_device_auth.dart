@@ -14,10 +14,14 @@ abstract interface class AccountDeviceAuthSession {
   Future<void> close();
 }
 
-/// A session whose provider opens the sign-in page itself and may answer with
-/// an authorization code that the user pastes back into the app.
+/// A session whose provider accepts an authorization code pasted back into the
+/// app (either as a fallback after opening the browser itself, or as the
+/// primary handoff when Nini Hub opens [verificationUrl]).
 abstract interface class AccountAuthorizationCodeSession
     implements AccountDeviceAuthSession {
+  /// Whether the provider CLI already opens the sign-in URL in the browser.
+  bool get opensBrowserItself;
+
   Future<void> submitAuthorizationCode(String code);
 }
 

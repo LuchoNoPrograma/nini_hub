@@ -262,37 +262,43 @@ void main() {
     );
   });
 
-  test('delete validates then returns the rediscovered snapshot', () async {
-    final remaining = _profile(id: 'remaining', profileName: 'remaining');
-    final fixture = _Fixture(discovered: [remaining]);
+  test(
+    'delete validates then returns the persisted snapshot without rediscovery',
+    () async {
+      final remaining = _profile(id: 'remaining', profileName: 'remaining');
+      final fixture = _Fixture(listed: [remaining]);
 
-    final snapshot = await fixture.delete(
-      const DeleteProfileCommand('profile-id'),
-    );
+      final snapshot = await fixture.delete(
+        const DeleteProfileCommand('profile-id'),
+      );
 
-    expect(fixture.events, [
-      'repository.find:profile-id',
-      'lifecycle.delete:profile-id',
-      'discovery.discover',
-    ]);
-    expect(snapshot.profiles, [remaining]);
-  });
+      expect(fixture.events, [
+        'repository.find:profile-id',
+        'lifecycle.delete:profile-id',
+        'repository.listAll',
+      ]);
+      expect(snapshot.profiles, [remaining]);
+    },
+  );
 
-  test('delete allows deactivated managed profiles and rediscovers', () async {
-    final fixture = _Fixture(
-      stored: _profile(kind: ProfileKind.deactivated),
-      discovered: [],
-    );
-    final snapshot = await fixture.delete(
-      const DeleteProfileCommand('profile-id'),
-    );
-    expect(fixture.events, [
-      'repository.find:profile-id',
-      'lifecycle.delete:profile-id',
-      'discovery.discover',
-    ]);
-    expect(snapshot.profiles, isEmpty);
-  });
+  test(
+    'delete allows deactivated managed profiles without rediscovery',
+    () async {
+      final fixture = _Fixture(
+        stored: _profile(kind: ProfileKind.deactivated),
+        listed: [],
+      );
+      final snapshot = await fixture.delete(
+        const DeleteProfileCommand('profile-id'),
+      );
+      expect(fixture.events, [
+        'repository.find:profile-id',
+        'lifecycle.delete:profile-id',
+        'repository.listAll',
+      ]);
+      expect(snapshot.profiles, isEmpty);
+    },
+  );
 
   for (final kind in [ProfileKind.full, ProfileKind.deactivated]) {
     test('delete rejects main profiles before lifecycle: $kind', () async {
@@ -308,8 +314,8 @@ void main() {
   }
 
   test('delete wraps a post-lifecycle failure without rollback', () async {
-    final cause = StateError('rescan failed');
-    final fixture = _Fixture(discoveryFailure: cause);
+    final cause = StateError('repository list failed');
+    final fixture = _Fixture(listFailure: cause);
 
     await expectLater(
       fixture.delete(const DeleteProfileCommand('profile-id')),
@@ -365,14 +371,18 @@ final class _Fixture {
   _Fixture({
     Profile? stored,
     bool hasStoredProfile = true,
+    List<Profile>? listed,
     List<Profile>? discovered,
     Object? discoveryFailure,
+    Object? listFailure,
     Object? saveFailure,
     Object? createFailure,
   }) : events = [],
        repository = _MemoryRepository(
          [],
          hasStoredProfile ? stored ?? _profile() : null,
+         listed: listed,
+         listFailure: listFailure,
          saveFailure: saveFailure,
        ),
        discovery = _MemoryDiscovery(
@@ -416,11 +426,27 @@ final class _Fixture {
 }
 
 final class _MemoryRepository implements ProfileRepository {
-  _MemoryRepository(this.events, this.profile, {this.saveFailure});
+  _MemoryRepository(
+    this.events,
+    this.profile, {
+    this.listed,
+    this.listFailure,
+    this.saveFailure,
+  });
 
   List<String> events;
   Profile? profile;
+  final List<Profile>? listed;
+  final Object? listFailure;
   final Object? saveFailure;
+
+  @override
+  Future<List<Profile>> listAll() async {
+    events.add('repository.listAll');
+    final error = listFailure;
+    if (error != null) throw error;
+    return listed ?? [?profile];
+  }
 
   @override
   Future<Profile?> findById(String profileId) async {

@@ -1,6 +1,7 @@
 import 'package:nini_hub/core/database/app_database.dart';
 import 'package:nini_hub/features/heartbeat/domain/heartbeat_daily_schedule.dart';
 import 'package:nini_hub/features/profiles/data/profile_discovery_service.dart';
+import 'package:nini_hub/features/profiles/domain/profile_provider.dart';
 import 'package:nini_hub/features/settings/domain/settings_ports.dart';
 
 typedef RequestTimeoutSetter = void Function(int seconds);
@@ -51,7 +52,7 @@ final class DesktopSettingsRuntime implements SettingsRuntime {
     monitorWeeklyProfiles(
       _discoveredProfiles.where(
         (profile) =>
-            profile.toolKey == 'codex' &&
+            profileProviderOrNull(profile.toolKey)?.heartbeatModel != null &&
             profile.isAvailable &&
             profile.hasAuthFile,
       ),

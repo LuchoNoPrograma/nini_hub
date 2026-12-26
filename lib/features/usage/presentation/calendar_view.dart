@@ -7,6 +7,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:nini_hub/app/providers.dart';
 import 'package:nini_hub/core/formatters.dart';
 import 'package:nini_hub/core/widgets/app_primitives.dart';
+import 'package:nini_hub/features/profiles/domain/profile_provider.dart';
+import 'package:nini_hub/features/profiles/presentation/profile_provider_icon.dart';
 import 'package:nini_hub/features/usage/domain/usage.dart';
 import 'package:table_calendar/table_calendar.dart';
 
@@ -100,15 +102,6 @@ class _UsageCalendarViewState extends ConsumerState<UsageCalendarView> {
         )
         .map((entry) => entry.value)
         .toList();
-    final totalTokens = monthData.fold<int>(
-      0,
-      (sum, item) => sum + item.tokens,
-    );
-    final observedDays = monthData.where((item) => item.hasActivity).length;
-    final monthChecks = monthData.fold<int>(
-      0,
-      (sum, item) => sum + item.successfulChecks + item.failedChecks,
-    );
     return SingleChildScrollView(
       // The section is rebuilt on every tab switch; the storage key brings the
       // scroll position back.
@@ -117,11 +110,13 @@ class _UsageCalendarViewState extends ConsumerState<UsageCalendarView> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const SectionTitle(
-            title: 'Estadísticas de uso',
-            subtitle:
-                'Explora los tokens registrados y el seguimiento de tus cuentas.',
+          _StatisticsHeader(
+            focusedDay: focusedDay,
+            onToday: _goToday,
+            onPrevious: _canShiftMonth(-1) ? () => _shiftMonth(-1) : null,
+            onNext: _canShiftMonth(1) ? () => _shiftMonth(1) : null,
           ),
+          const SizedBox(height: 8),
           // Fixed height: the page must not shift on every background sync.
           SizedBox(
             height: 2,
@@ -141,101 +136,18 @@ class _UsageCalendarViewState extends ConsumerState<UsageCalendarView> {
               onRetry: controller.loadCalendar,
               onDismiss: controller.clearCalendarFailure,
             ),
-          const SizedBox(height: 14),
-          Text(
-            'Resumen del mes',
-            style: Theme.of(context).textTheme.titleMedium,
-          ),
-          SizedBox(
-            height: 36,
-            child: Row(
-              children: [
-                Expanded(
-                  child: AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 180),
-                    child: Text(
-                      formatMonth(focusedDay),
-                      key: ValueKey('${focusedDay.year}-${focusedDay.month}'),
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                  ),
-                ),
-                TextButton(onPressed: _goToday, child: const Text('Hoy')),
-                const SizedBox(width: 2),
-                AppIconButton(
-                  icon: Icons.chevron_left,
-                  tooltip: 'Mes anterior',
-                  onPressed: _canShiftMonth(-1) ? () => _shiftMonth(-1) : null,
-                ),
-                AppIconButton(
-                  icon: Icons.chevron_right,
-                  tooltip: 'Mes siguiente',
-                  onPressed: _canShiftMonth(1) ? () => _shiftMonth(1) : null,
-                ),
-              ],
-            ),
-          ),
-          Divider(
-            height: 1,
-            color: Theme.of(context).colorScheme.outlineVariant,
-          ),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
-            decoration: BoxDecoration(
-              border: Border.symmetric(
-                horizontal: BorderSide(
-                  color: Theme.of(context).colorScheme.outline,
-                ),
-              ),
-            ),
-            child: Wrap(
-              spacing: 22,
-              runSpacing: 8,
-              children: [
-                MetricItem(
-                  label: 'Tokens en ${formatMonth(focusedDay)}',
-                  value: formatCompactInt(totalTokens),
-                  icon: Icons.data_usage,
-                ),
-                MetricItem(
-                  label: 'Días con registros',
-                  value: '$observedDays',
-                  icon: Icons.calendar_view_month_outlined,
-                  color: const Color(0xFF58E2AD),
-                ),
-                MetricItem(
-                  label: 'Comprobaciones de uso',
-                  value: '$monthChecks',
-                  icon: Icons.fact_check_outlined,
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 8),
-          const Text(
-            'Las comprobaciones consultan el estado de las cuentas. Los días con registros también incluyen reinicios y renovaciones.',
-          ),
-          const SizedBox(height: 18),
-          _UsageTrend(
-            data: state.calendar.days,
-            anchorDay: selected,
-            onDaySelected: _selectDay,
-          ),
-          const SizedBox(height: 20),
-          Text(
-            'Detalle por día',
-            style: Theme.of(context).textTheme.titleLarge,
-          ),
-          const SizedBox(height: 4),
-          const Text(
-            'Selecciona una fecha para ver los registros de cada cuenta.',
-          ),
+          const SizedBox(height: 10),
+          _MonthSummary(days: monthData),
           const SizedBox(height: 12),
           LayoutBuilder(
             builder: (context, constraints) {
-              final calendar = _CalendarPanel(
-                data: state.calendar.days,
+              final trend = _UsageTrend(
+                data: calendar,
+                anchorDay: selected,
+                onDaySelected: _selectDay,
+              );
+              final monthGrid = _CalendarPanel(
+                data: calendar,
                 focusedDay: focusedDay,
                 firstDay: _firstDay,
                 lastDay: _lastDay,
@@ -248,12 +160,23 @@ class _UsageCalendarViewState extends ConsumerState<UsageCalendarView> {
                 data: state.calendar[selected],
               );
               if (constraints.maxWidth >= 840) {
+                // The detail sits beside both the trend and the calendar, so
+                // picking a day in either one never needs a scroll.
                 return SizedBox(
-                  height: 440,
+                  height: _trendHeight + 12 + _calendarHeight,
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Expanded(flex: 3, child: calendar),
+                      Expanded(
+                        flex: 3,
+                        child: Column(
+                          children: [
+                            SizedBox(height: _trendHeight, child: trend),
+                            const SizedBox(height: 12),
+                            Expanded(child: monthGrid),
+                          ],
+                        ),
+                      ),
                       const SizedBox(width: 12),
                       Expanded(flex: 2, child: inspector),
                     ],
@@ -262,17 +185,228 @@ class _UsageCalendarViewState extends ConsumerState<UsageCalendarView> {
               }
               return Column(
                 children: [
-                  SizedBox(height: 440, child: calendar),
+                  SizedBox(height: _trendHeight, child: trend),
+                  const SizedBox(height: 12),
+                  SizedBox(height: _calendarHeight, child: monthGrid),
                   const SizedBox(height: 12),
                   SizedBox(height: 440, child: inspector),
                 ],
               );
             },
           ),
-          const SizedBox(height: 14),
         ],
       ),
     );
+  }
+}
+
+const double _trendHeight = 268;
+const double _calendarHeight = 392;
+
+class _StatisticsHeader extends StatelessWidget {
+  const _StatisticsHeader({
+    required this.focusedDay,
+    required this.onToday,
+    required this.onPrevious,
+    required this.onNext,
+  });
+
+  final DateTime focusedDay;
+  final VoidCallback onToday;
+  final VoidCallback? onPrevious;
+  final VoidCallback? onNext;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            'Estadísticas de uso',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.headlineMedium,
+          ),
+        ),
+        TextButton(onPressed: onToday, child: const Text('Hoy')),
+        const SizedBox(width: 6),
+        Container(
+          height: 40,
+          decoration: BoxDecoration(
+            color: theme.colorScheme.surfaceContainerLow,
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(color: theme.colorScheme.outline),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              AppIconButton(
+                icon: Icons.chevron_left,
+                tooltip: 'Mes anterior',
+                onPressed: onPrevious,
+              ),
+              // Fixed width: the arrows stay under the pointer while paging.
+              SizedBox(
+                width: 132,
+                child: Text(
+                  formatMonth(focusedDay),
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleMedium,
+                ),
+              ),
+              AppIconButton(
+                icon: Icons.chevron_right,
+                tooltip: 'Mes siguiente',
+                onPressed: onNext,
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _MonthSummary extends StatelessWidget {
+  const _MonthSummary({required this.days});
+
+  final List<UsageCalendarDay> days;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    var tokens = 0;
+    var activeDays = 0;
+    var checks = 0;
+    var failed = 0;
+    UsageCalendarDay? peak;
+    for (final day in days) {
+      tokens += day.tokens;
+      if (day.tokens > 0) activeDays++;
+      checks += day.successfulChecks + day.failedChecks;
+      failed += day.failedChecks;
+      if (day.tokens > (peak?.tokens ?? 0)) peak = day;
+    }
+    final items = [
+      _SummaryItem(
+        label: 'Tokens del mes',
+        value: formatCompactInt(tokens),
+        caption: activeDays == 1
+            ? '1 día con consumo'
+            : '$activeDays días con consumo',
+        tooltip: formatTokenDetails(tokens),
+        highlighted: true,
+      ),
+      _SummaryItem(
+        label: 'Promedio diario',
+        value: activeDays == 0 ? '—' : formatCompactInt(tokens ~/ activeDays),
+        caption: 'en días con consumo',
+      ),
+      _SummaryItem(
+        label: 'Día de mayor uso',
+        value: peak == null ? '—' : formatCompactInt(peak.tokens),
+        caption: peak == null
+            ? 'sin consumo'
+            : '${peak.day.day} ${_shortMonth(peak.day)}',
+      ),
+      _SummaryItem(
+        label: 'Comprobaciones',
+        value: formatInteger(checks),
+        caption: failed == 0
+            ? 'sin fallos'
+            : '${formatInteger(failed)} ${failed == 1 ? 'fallida' : 'fallidas'}',
+        tooltip: 'Consultas automáticas o manuales al estado de las cuentas',
+        alert: failed > 0,
+      ),
+    ];
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(vertical: 12),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: theme.colorScheme.outline),
+      ),
+      child: IntrinsicHeight(
+        child: Row(
+          children: [
+            for (var index = 0; index < items.length; index++) ...[
+              if (index > 0)
+                VerticalDivider(
+                  width: 1,
+                  color: theme.colorScheme.outlineVariant,
+                ),
+              Expanded(child: items[index]),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SummaryItem extends StatelessWidget {
+  const _SummaryItem({
+    required this.label,
+    required this.value,
+    required this.caption,
+    this.tooltip,
+    this.highlighted = false,
+    this.alert = false,
+  });
+
+  final String label;
+  final String value;
+  final String caption;
+  final String? tooltip;
+  final bool highlighted;
+  final bool alert;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final muted = theme.textTheme.labelSmall?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
+    final content = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: muted,
+          ),
+          const SizedBox(height: 3),
+          Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.headlineLarge?.copyWith(
+              color: highlighted ? theme.colorScheme.primary : null,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            caption,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: alert
+                ? muted?.copyWith(color: theme.colorScheme.error)
+                : muted,
+          ),
+        ],
+      ),
+    );
+    return tooltip == null
+        ? content
+        : Tooltip(message: tooltip!, child: content);
   }
 }
 
@@ -346,8 +480,31 @@ class _CalendarPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    var busiest = 0;
+    for (final entry in data.entries) {
+      if (entry.key.year == focusedDay.year &&
+          entry.key.month == focusedDay.month &&
+          entry.value.tokens > busiest) {
+        busiest = entry.value.tokens;
+      }
+    }
+    _CalendarCell cell(
+      DateTime day, {
+      bool today = false,
+      bool selected = false,
+    }) {
+      final value = data[_day(day)];
+      return _CalendarCell(
+        day: day,
+        data: value,
+        level: _heatLevel(value?.tokens ?? 0, busiest),
+        today: today,
+        selected: selected,
+      );
+    }
+
     return Container(
-      padding: const EdgeInsets.fromLTRB(12, 5, 12, 10),
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
       decoration: BoxDecoration(
         color: theme.colorScheme.surfaceContainerLow,
         borderRadius: BorderRadius.circular(6),
@@ -355,16 +512,6 @@ class _CalendarPanel extends StatelessWidget {
       ),
       child: Column(
         children: [
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Text(
-                'Calendario · ${formatMonth(focusedDay)}',
-                style: theme.textTheme.titleMedium,
-              ),
-            ),
-          ),
           TableCalendar<UsageCalendarDay>(
             locale: 'es',
             firstDay: firstDay,
@@ -374,8 +521,8 @@ class _CalendarPanel extends StatelessWidget {
             onDaySelected: (selected, _) => onSelected(selected),
             onPageChanged: onPageChanged,
             startingDayOfWeek: StartingDayOfWeek.monday,
-            rowHeight: 43,
-            daysOfWeekHeight: 28,
+            rowHeight: 53,
+            daysOfWeekHeight: 24,
             sixWeekMonthsEnforced: true,
             headerVisible: false,
             availableGestures: AvailableGestures.horizontalSwipe,
@@ -392,49 +539,87 @@ class _CalendarPanel extends StatelessWidget {
               cellMargin: const EdgeInsets.all(2),
             ),
             calendarBuilders: CalendarBuilders(
-              defaultBuilder: (context, day, _) =>
-                  _CalendarCell(day: day, data: data[_day(day)]),
-              todayBuilder: (context, day, _) =>
-                  _CalendarCell(day: day, data: data[_day(day)], today: true),
-              outsideBuilder: (context, day, _) => Opacity(
-                opacity: .38,
-                child: _CalendarCell(day: day, data: data[_day(day)]),
-              ),
-              selectedBuilder: (context, day, _) => _CalendarCell(
-                day: day,
-                data: data[_day(day)],
+              defaultBuilder: (context, day, _) => cell(day),
+              todayBuilder: (context, day, _) => cell(day, today: true),
+              outsideBuilder: (context, day, _) =>
+                  Opacity(opacity: .38, child: cell(day)),
+              selectedBuilder: (context, day, _) => cell(
+                day,
                 today: isSameDay(day, DateTime.now()),
                 selected: true,
               ),
             ),
           ),
-          const SizedBox(height: 10),
+          const Spacer(),
           Wrap(
-            spacing: 14,
-            runSpacing: 6,
+            spacing: 16,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
+              const _HeatLegend(),
               _CalendarLegend(
-                color: theme.colorScheme.primary,
-                label: 'Tokens',
-              ),
-              _CalendarLegend(
-                color: theme.colorScheme.onSurfaceVariant,
-                label: 'Solo comprobaciones',
-              ),
-              const _CalendarLegend(
-                color: Color(0xFF58E2AD),
-                label: 'Reinicio previsto',
-              ),
-              _CalendarLegend(
-                color: theme.colorScheme.tertiary,
-                label: 'Renovación',
-              ),
-              _CalendarLegend(
-                color: theme.colorScheme.error,
+                marker: StatusDot(color: theme.colorScheme.error, size: 6),
                 label: 'Comprobación fallida',
+              ),
+              _CalendarLegend(
+                marker: Icon(
+                  Icons.autorenew,
+                  size: 12,
+                  color: theme.colorScheme.tertiary,
+                ),
+                label: 'Renovación',
               ),
             ],
           ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Steps of the token heat scale; zero means no recorded consumption.
+const int _heatSteps = 4;
+
+int _heatLevel(int tokens, int busiest) {
+  if (tokens <= 0 || busiest <= 0) return 0;
+  return (tokens / busiest * _heatSteps).ceil().clamp(1, _heatSteps);
+}
+
+Color _heatColor(ColorScheme colors, int level) => level == 0
+    ? colors.surfaceContainer.withValues(alpha: .55)
+    : Color.alphaBlend(
+        colors.primary.withValues(alpha: .02 + level * .1),
+        colors.surfaceContainerLow,
+      );
+
+class _HeatLegend extends StatelessWidget {
+  const _HeatLegend();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final style = theme.textTheme.labelSmall?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
+    return Tooltip(
+      message: 'Tokens de cada día frente al día de mayor uso del mes',
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text('Menos', style: style),
+          const SizedBox(width: 5),
+          for (var level = 0; level <= _heatSteps; level++)
+            Container(
+              width: 12,
+              height: 12,
+              margin: const EdgeInsets.only(right: 3),
+              decoration: BoxDecoration(
+                color: _heatColor(theme.colorScheme, level),
+                borderRadius: BorderRadius.circular(3),
+              ),
+            ),
+          const SizedBox(width: 2),
+          Text('Más tokens', style: style),
         ],
       ),
     );
@@ -445,12 +630,14 @@ class _CalendarCell extends StatelessWidget {
   const _CalendarCell({
     required this.day,
     required this.data,
+    required this.level,
     this.today = false,
     this.selected = false,
   });
 
   final DateTime day;
   final UsageCalendarDay? data;
+  final int level;
   final bool today;
   final bool selected;
 
@@ -459,13 +646,7 @@ class _CalendarCell extends StatelessWidget {
     final theme = Theme.of(context);
     final alert = (data?.failedChecks ?? 0) > 0;
     final tokens = data?.tokens ?? 0;
-    final background = selected
-        ? theme.colorScheme.primary.withValues(alpha: .1)
-        : alert
-        ? theme.colorScheme.error.withValues(alpha: .08)
-        : today
-        ? theme.colorScheme.surfaceContainerHigh
-        : Colors.transparent;
+    final renewal = (data?.renewalCount ?? 0) > 0;
     final tooltip = <String>[
       formatFullDate(day),
       if (today) 'Hoy',
@@ -488,107 +669,62 @@ class _CalendarCell extends StatelessWidget {
           key: ValueKey('calendar-day-${day.year}-${day.month}-${day.day}'),
           duration: const Duration(milliseconds: 160),
           curve: Curves.easeOutCubic,
-          padding: const EdgeInsets.fromLTRB(4, 3, 4, 4),
+          margin: const EdgeInsets.all(1.5),
+          padding: const EdgeInsets.fromLTRB(6, 4, 6, 4),
           decoration: BoxDecoration(
-            color: background,
+            color: _heatColor(theme.colorScheme, level),
             borderRadius: BorderRadius.circular(5),
-            border: selected
-                ? Border.all(
-                    color: theme.colorScheme.primary.withValues(alpha: .7),
-                  )
-                : today
-                ? Border.all(color: theme.colorScheme.primary)
-                : null,
+            // Always present so selecting a day does not move its content.
+            border: Border.all(
+              width: 1.5,
+              color: selected
+                  ? theme.colorScheme.primary
+                  : today
+                  ? theme.colorScheme.onSurfaceVariant
+                  : Colors.transparent,
+            ),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
                 children: [
-                  AnimatedContainer(
-                    duration: const Duration(milliseconds: 160),
-                    width: 20,
-                    height: 20,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: selected
-                          ? theme.colorScheme.primary
-                          : Colors.transparent,
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: Text(
-                      '${day.day}',
-                      style: theme.textTheme.labelMedium?.copyWith(
-                        color: selected ? theme.colorScheme.onPrimary : null,
-                        fontWeight: selected || today
-                            ? FontWeight.w700
-                            : FontWeight.w500,
-                      ),
+                  Text(
+                    '${day.day}',
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: selected ? theme.colorScheme.primary : null,
+                      fontWeight: selected || today
+                          ? FontWeight.w700
+                          : FontWeight.w500,
                     ),
                   ),
                   const Spacer(),
-                  if (today)
-                    Text(
-                      'HOY',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: theme.colorScheme.primary,
-                        fontWeight: FontWeight.w700,
-                      ),
+                  if (renewal)
+                    Icon(
+                      Icons.autorenew,
+                      size: 12,
+                      color: theme.colorScheme.tertiary,
                     ),
+                  if (alert) ...[
+                    const SizedBox(width: 4),
+                    StatusDot(color: theme.colorScheme.error, size: 6),
+                  ],
                 ],
               ),
               const Spacer(),
-              if (data?.hasActivity == true)
-                LayoutBuilder(
-                  builder: (context, constraints) {
-                    final narrow = constraints.maxWidth < 70;
-                    return Row(
-                      children: [
-                        if (tokens > 0)
-                          _Marker(
-                            color: selected
-                                ? theme.colorScheme.onSurface
-                                : theme.colorScheme.primary,
-                          ),
-                        if (tokens == 0 &&
-                            (data?.successfulChecks ?? 0) > 0 &&
-                            (data?.resetCount ?? 0) == 0 &&
-                            (data?.renewalCount ?? 0) == 0 &&
-                            !alert)
-                          _Marker(color: theme.colorScheme.onSurfaceVariant),
-                        if ((data?.resetCount ?? 0) > 0)
-                          const _Marker(color: Color(0xFF58E2AD)),
-                        if ((data?.renewalCount ?? 0) > 0)
-                          _Marker(color: theme.colorScheme.tertiary),
-                        if ((data?.failedChecks ?? 0) > 0)
-                          _Marker(color: theme.colorScheme.error),
-                        if (tokens > 0) ...[
-                          const SizedBox(width: 2),
-                          Expanded(
-                            child: Align(
-                              alignment: Alignment.centerRight,
-                              child: FittedBox(
-                                fit: BoxFit.scaleDown,
-                                child: Text(
-                                  narrow
-                                      ? formatCompactInt(
-                                          tokens,
-                                        ).replaceAll(' ', '')
-                                      : formatCompactInt(tokens),
-                                  style: theme.textTheme.labelSmall?.copyWith(
-                                    color: selected
-                                        ? theme.colorScheme.primary
-                                        : theme.colorScheme.onSurfaceVariant,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ],
-                    );
-                  },
+              if (tokens > 0)
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      formatCompactInt(tokens),
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: theme.colorScheme.onSurface,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
                 ),
             ],
           ),
@@ -599,250 +735,10 @@ class _CalendarCell extends StatelessWidget {
 }
 
 class _CalendarLegend extends StatelessWidget {
-  const _CalendarLegend({required this.color, required this.label});
+  const _CalendarLegend({required this.marker, required this.label});
 
-  final Color color;
+  final Widget marker;
   final String label;
-
-  @override
-  Widget build(BuildContext context) => Row(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      _Marker(color: color),
-      const SizedBox(width: 3),
-      Text(label, style: Theme.of(context).textTheme.labelSmall),
-    ],
-  );
-}
-
-class _Marker extends StatelessWidget {
-  const _Marker({required this.color});
-
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    width: 5,
-    height: 5,
-    margin: const EdgeInsets.only(right: 3),
-    decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-  );
-}
-
-class _DayInspector extends StatelessWidget {
-  const _DayInspector({required this.day, required this.data});
-
-  final DateTime day;
-  final UsageCalendarDay? data;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final accounts = data?.accounts ?? const <UsageAccountDay>[];
-    final checks = (data?.successfulChecks ?? 0) + (data?.failedChecks ?? 0);
-    final isToday = isSameDay(day, DateTime.now());
-    return Semantics(
-      container: true,
-      liveRegion: true,
-      label: 'Detalle de ${formatFullDate(day)}',
-      child: Container(
-        decoration: BoxDecoration(
-          color: theme.colorScheme.surfaceContainerLow,
-          borderRadius: BorderRadius.circular(6),
-          border: Border.all(color: theme.colorScheme.outline),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(18, 14, 12, 12),
-              child: Row(
-                children: [
-                  Container(
-                    width: 40,
-                    height: 40,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: theme.colorScheme.primary.withValues(alpha: .12),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Text(
-                      '${day.day}',
-                      style: theme.textTheme.titleLarge?.copyWith(
-                        color: theme.colorScheme.primary,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 11),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          formatFullDate(day),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.titleLarge,
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          accounts.isEmpty
-                              ? 'Sin actividad registrada'
-                              : '${accounts.length} ${accounts.length == 1 ? 'cuenta con registros' : 'cuentas con registros'}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  if (isToday) const _TodayBadge(),
-                ],
-              ),
-            ),
-            Divider(height: 1, color: theme.colorScheme.outlineVariant),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-              color: theme.colorScheme.surfaceContainerLow,
-              child: Wrap(
-                spacing: 24,
-                runSpacing: 10,
-                children: [
-                  _DayMetric(
-                    label: 'Tokens',
-                    value: formatCompactInt(data?.tokens ?? 0),
-                    caption: '${formatInteger(data?.tokens ?? 0)} exactos',
-                    tooltip: formatTokenDetails(data?.tokens ?? 0),
-                  ),
-                  _DayMetric(label: 'Comprobaciones', value: '$checks'),
-                  _DayMetric(
-                    label: 'Con datos',
-                    value: '${data?.successfulChecks ?? 0}',
-                  ),
-                  _DayMetric(
-                    label: 'Fallidas',
-                    value: '${data?.failedChecks ?? 0}',
-                    alert: (data?.failedChecks ?? 0) > 0,
-                  ),
-                ],
-              ),
-            ),
-            Divider(height: 1, color: theme.colorScheme.outlineVariant),
-            if (accounts.isEmpty)
-              Flexible(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 24,
-                    vertical: 42,
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        Icons.calendar_today_outlined,
-                        size: 28,
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                      const SizedBox(height: 10),
-                      Text(
-                        'No hay datos para este día',
-                        style: theme.textTheme.titleMedium,
-                      ),
-                    ],
-                  ),
-                ),
-              )
-            else ...[
-              Padding(
-                padding: const EdgeInsets.fromLTRB(18, 13, 18, 8),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text(
-                    'Registros por cuenta',
-                    style: theme.textTheme.titleMedium,
-                  ),
-                ),
-              ),
-              Flexible(
-                child: ListView.separated(
-                  padding: const EdgeInsets.fromLTRB(18, 0, 18, 16),
-                  shrinkWrap: true,
-                  itemCount: accounts.length,
-                  separatorBuilder: (_, _) => Divider(
-                    height: 1,
-                    color: theme.colorScheme.outlineVariant,
-                  ),
-                  // Keyed by account: without it the availability bar of one
-                  // account animated from the value of another.
-                  itemBuilder: (context, index) => _AccountDayRow(
-                    key: ValueKey<String>(accounts[index].profileId),
-                    account: accounts[index],
-                  ),
-                ),
-              ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _DayMetric extends StatelessWidget {
-  const _DayMetric({
-    required this.label,
-    required this.value,
-    this.caption,
-    this.tooltip,
-    this.alert = false,
-  });
-
-  final String label;
-  final String value;
-  final String? caption;
-  final String? tooltip;
-  final bool alert;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final metric = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(
-          label,
-          style: theme.textTheme.labelSmall?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
-          ),
-        ),
-        const SizedBox(height: 2),
-        Text(
-          value,
-          style: theme.textTheme.titleMedium?.copyWith(
-            color: alert ? theme.colorScheme.error : null,
-          ),
-        ),
-        if (caption != null) ...[
-          const SizedBox(height: 1),
-          Text(
-            caption!,
-            style: theme.textTheme.labelSmall?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
-            ),
-          ),
-        ],
-      ],
-    );
-    return tooltip == null ? metric : Tooltip(message: tooltip, child: metric);
-  }
-}
-
-class _TodayBadge extends StatelessWidget {
-  const _TodayBadge();
 
   @override
   Widget build(BuildContext context) {
@@ -850,13 +746,12 @@ class _TodayBadge extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(Icons.today_outlined, size: 13, color: theme.colorScheme.primary),
+        marker,
         const SizedBox(width: 5),
         Text(
-          'Hoy',
-          style: theme.textTheme.labelMedium?.copyWith(
-            color: theme.colorScheme.primary,
-            fontWeight: FontWeight.w700,
+          label,
+          style: theme.textTheme.labelSmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
           ),
         ),
       ],
@@ -864,105 +759,174 @@ class _TodayBadge extends StatelessWidget {
   }
 }
 
-class _AccountDayRow extends StatelessWidget {
-  const _AccountDayRow({super.key, required this.account});
+class _DayInspector extends StatefulWidget {
+  const _DayInspector({required this.day, required this.data});
 
-  final UsageAccountDay account;
+  final DateTime day;
+  final UsageCalendarDay? data;
+
+  @override
+  State<_DayInspector> createState() => _DayInspectorState();
+}
+
+class _DayInspectorState extends State<_DayInspector> {
+  // Null follows the default: idle accounts open only when nothing else does.
+  bool? _showIdle;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final checks = account.successfulChecks + account.failedChecks;
-    final details = <String>[
-      if (checks > 0)
-        '$checks ${checks == 1 ? 'comprobación' : 'comprobaciones'}',
-      if (account.resetCount > 0)
-        '${account.resetCount} ${account.resetCount == 1 ? 'reinicio previsto' : 'reinicios previstos'}',
-      if (account.renewalCount > 0)
-        '${account.renewalCount} ${account.renewalCount == 1 ? 'renovación' : 'renovaciones'}',
+    final data = widget.data;
+    final accounts = data?.accounts ?? const <UsageAccountDay>[];
+    final active = [
+      for (final account in accounts)
+        if (account.tokens > 0) account,
     ];
+    final idle = [
+      for (final account in accounts)
+        if (account.tokens <= 0) account,
+    ];
+    final showIdle = _showIdle ?? active.isEmpty;
+    final rows = [...active, if (showIdle) ...idle];
+    return Semantics(
+      container: true,
+      liveRegion: true,
+      label: 'Detalle de ${formatFullDate(widget.day)}',
+      child: Container(
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: theme.colorScheme.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(color: theme.colorScheme.outline),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _DayHeader(day: widget.day, data: data),
+            Divider(height: 1, color: theme.colorScheme.outlineVariant),
+            Expanded(
+              child: accounts.isEmpty
+                  ? Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.calendar_today_outlined,
+                            size: 28,
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                          const SizedBox(height: 10),
+                          Text(
+                            'No hay datos para este día',
+                            style: theme.textTheme.titleMedium,
+                          ),
+                        ],
+                      ),
+                    )
+                  : ListView.builder(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      itemCount: rows.length + (idle.isEmpty ? 0 : 1),
+                      itemBuilder: (context, index) {
+                        if (idle.isNotEmpty && index == active.length) {
+                          return _IdleAccountsToggle(
+                            accounts: idle,
+                            expanded: showIdle,
+                            onPressed: () =>
+                                setState(() => _showIdle = !showIdle),
+                          );
+                        }
+                        final account =
+                            rows[index > active.length ? index - 1 : index];
+                        return _AccountDayRow(
+                          key: ValueKey<String>(account.profileId),
+                          account: account,
+                          busiest: active.isEmpty ? 0 : active.first.tokens,
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _DayHeader extends StatelessWidget {
+  const _DayHeader({required this.day, required this.data});
+
+  final DateTime day;
+  final UsageCalendarDay? data;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final tokens = data?.tokens ?? 0;
+    final accounts = data?.accounts.length ?? 0;
+    final failed = data?.failedChecks ?? 0;
+    final checks = (data?.successfulChecks ?? 0) + failed;
+    final muted = theme.textTheme.bodySmall?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 12),
+      padding: const EdgeInsets.fromLTRB(16, 13, 16, 12),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _AccountAvatar(name: account.displayName),
-          const SizedBox(width: 11),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        account.displayName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.titleMedium,
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Tooltip(
-                      message: formatTokenDetails(account.tokens),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        children: [
-                          Text(
-                            formatCompactInt(account.tokens),
-                            style: theme.textTheme.titleMedium?.copyWith(
-                              color: theme.colorScheme.primary,
-                            ),
-                          ),
-                          Text(
-                            '${formatInteger(account.tokens)} tokens',
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
+                Text(
+                  formatFullDate(day),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleLarge,
                 ),
-                if (account.email.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Text(
+                  accounts == 0
+                      ? 'Sin actividad registrada'
+                      : '$accounts ${accounts == 1 ? 'cuenta con registros' : 'cuentas con registros'}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: muted,
+                ),
+                if (checks > 0) ...[
                   const SizedBox(height: 2),
-                  Text(
-                    account.email,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-                if (account.lowestRemaining != null) ...[
-                  const SizedBox(height: 9),
-                  _AvailabilityBar(
-                    profileId: account.profileId,
-                    remaining: account.lowestRemaining!,
-                  ),
-                ],
-                if (details.isNotEmpty || account.failedChecks > 0) ...[
-                  const SizedBox(height: 7),
                   Text.rich(
                     TextSpan(
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
+                      text: checks == 1
+                          ? '1 comprobación'
+                          : '${formatInteger(checks)} comprobaciones',
                       children: [
-                        if (details.isNotEmpty)
-                          TextSpan(text: details.join('  ·  ')),
-                        if (account.failedChecks > 0)
+                        if (failed > 0)
                           TextSpan(
                             text:
-                                '${details.isEmpty ? '' : '  ·  '}${account.failedChecks} ${account.failedChecks == 1 ? 'fallida' : 'fallidas'}',
+                                ' · ${formatInteger(failed)} ${failed == 1 ? 'fallida' : 'fallidas'}',
                             style: TextStyle(color: theme.colorScheme.error),
                           ),
                       ],
                     ),
+                    style: muted,
                   ),
                 ],
+              ],
+            ),
+          ),
+          const SizedBox(width: 12),
+          Tooltip(
+            message: formatTokenDetails(tokens),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text(
+                  formatCompactInt(tokens),
+                  style: theme.textTheme.headlineLarge?.copyWith(
+                    color: tokens > 0 ? theme.colorScheme.primary : null,
+                  ),
+                ),
+                Text('tokens', style: muted),
               ],
             ),
           ),
@@ -972,89 +936,191 @@ class _AccountDayRow extends StatelessWidget {
   }
 }
 
-class _AvailabilityBar extends StatelessWidget {
-  const _AvailabilityBar({required this.profileId, required this.remaining});
+class _IdleAccountsToggle extends StatelessWidget {
+  const _IdleAccountsToggle({
+    required this.accounts,
+    required this.expanded,
+    required this.onPressed,
+  });
 
-  final String profileId;
-  final double remaining;
+  final List<UsageAccountDay> accounts;
+  final bool expanded;
+  final VoidCallback onPressed;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final value = remaining.clamp(0, 100).toDouble();
-    final color = value <= 10
-        ? theme.colorScheme.error
-        : value <= 25
-        ? theme.colorScheme.tertiary
-        : theme.colorScheme.primary;
-    return Column(
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                'Mínimo disponible del día',
-                style: theme.textTheme.labelMedium?.copyWith(
-                  fontWeight: FontWeight.w600,
+    final failing = accounts.where((item) => item.failedChecks > 0).length;
+    return Semantics(
+      button: true,
+      expanded: expanded,
+      child: InkWell(
+        onTap: onPressed,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          child: Row(
+            children: [
+              SizedBox(
+                width: 22,
+                child: Icon(
+                  expanded ? Icons.expand_less : Icons.expand_more,
+                  size: 17,
+                  color: theme.colorScheme.onSurfaceVariant,
                 ),
               ),
-            ),
-            const SizedBox(width: 12),
-            Text(
-              '${value.toStringAsFixed(0)}% disponible',
-              style: theme.textTheme.labelSmall?.copyWith(
-                color: color,
-                fontWeight: FontWeight.w700,
+              const SizedBox(width: 11),
+              Expanded(
+                child: Text(
+                  '${accounts.length} sin tokens registrados',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
               ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 3),
-        Text(
-          'Menor porcentaje observado entre las cuotas de esta cuenta.',
-          style: theme.textTheme.bodySmall,
-        ),
-        const SizedBox(height: 5),
-        TweenAnimationBuilder<double>(
-          tween: Tween(begin: 0, end: value / 100),
-          duration: const Duration(milliseconds: 180),
-          curve: Curves.easeOutCubic,
-          builder: (context, progress, _) => LinearProgressIndicator(
-            key: ValueKey('calendar-availability-$profileId'),
-            value: progress,
-            minHeight: 6,
-            borderRadius: BorderRadius.circular(3),
-            color: color,
-            backgroundColor: theme.colorScheme.surfaceContainerHighest,
+              if (failing > 0)
+                Text(
+                  '$failing con fallos',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: theme.colorScheme.error,
+                  ),
+                ),
+            ],
           ),
         ),
-      ],
+      ),
     );
   }
 }
 
-class _AccountAvatar extends StatelessWidget {
-  const _AccountAvatar({required this.name});
+class _AccountDayRow extends StatelessWidget {
+  const _AccountDayRow({
+    super.key,
+    required this.account,
+    required this.busiest,
+  });
 
-  final String name;
+  final UsageAccountDay account;
+
+  /// Tokens of the account with the most consumption that day; the bars of
+  /// every row share this scale.
+  final int busiest;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final trimmed = name.trim();
-    return Container(
-      width: 32,
-      height: 32,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        color: theme.colorScheme.primary.withValues(alpha: .12),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Text(
-        trimmed.isEmpty ? '?' : trimmed.substring(0, 1).toUpperCase(),
-        style: theme.textTheme.labelLarge?.copyWith(
-          color: theme.colorScheme.primary,
-          fontWeight: FontWeight.w700,
+    final colors = theme.colorScheme;
+    final muted = theme.textTheme.labelSmall?.copyWith(
+      color: colors.onSurfaceVariant,
+    );
+    final checks = account.successfulChecks + account.failedChecks;
+    final remaining = account.lowestRemaining?.clamp(0, 100).toDouble();
+    final provider = profileProviderOrNull(account.toolKey);
+    final details = <String>[
+      '${account.displayName}${provider == null ? '' : ' · ${provider.productName}'}',
+      if (account.email.isNotEmpty) account.email,
+      if (account.tokens > 0) '${formatInteger(account.tokens)} tokens',
+      if (checks > 0)
+        '$checks ${checks == 1 ? 'comprobación' : 'comprobaciones'}',
+      if (account.resetCount > 0)
+        '${account.resetCount} ${account.resetCount == 1 ? 'reinicio previsto' : 'reinicios previstos'}',
+      if (account.renewalCount > 0)
+        '${account.renewalCount} ${account.renewalCount == 1 ? 'renovación' : 'renovaciones'}',
+      if (remaining != null)
+        'La cuota más baja del día llegó a ${remaining.toStringAsFixed(0)}% disponible',
+    ];
+    return Tooltip(
+      message: details.join('\n'),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
+        child: Row(
+          children: [
+            if (provider == null)
+              Icon(
+                Icons.person_outline,
+                size: 22,
+                color: colors.onSurfaceVariant,
+              )
+            else
+              ProfileProviderIcon(toolKey: account.toolKey, size: 22),
+            const SizedBox(width: 11),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          account.displayName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleMedium,
+                        ),
+                      ),
+                      if (account.email.isNotEmpty) ...[
+                        const SizedBox(width: 8),
+                        Flexible(
+                          flex: 2,
+                          child: Text(
+                            account.email,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: muted,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  if (account.tokens > 0) ...[
+                    const SizedBox(height: 5),
+                    LinearProgressIndicator(
+                      key: ValueKey('calendar-tokens-${account.profileId}'),
+                      value: busiest <= 0
+                          ? 0
+                          : (account.tokens / busiest).clamp(0, 1).toDouble(),
+                      minHeight: 4,
+                      borderRadius: BorderRadius.circular(2),
+                      color: colors.primary,
+                      backgroundColor: colors.surfaceContainerHighest,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 14),
+            // Minimum width: the bars of every row end at the same point.
+            ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 84),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  if (account.tokens > 0)
+                    Text(
+                      formatCompactInt(account.tokens),
+                      style: theme.textTheme.titleMedium,
+                    ),
+                  if (account.failedChecks > 0)
+                    Text(
+                      '${account.failedChecks} ${account.failedChecks == 1 ? 'fallida' : 'fallidas'}',
+                      style: muted?.copyWith(color: colors.error),
+                    )
+                  else if (remaining != null)
+                    Text(
+                      'mín. ${remaining.toStringAsFixed(0)}% libre',
+                      style: muted?.copyWith(
+                        color: remaining <= 10
+                            ? colors.error
+                            : remaining <= 25
+                            ? colors.tertiary
+                            : null,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -1219,13 +1285,21 @@ class _UsageTrendState extends State<_UsageTrend> {
         bottomTitles: AxisTitles(
           sideTitles: SideTitles(
             showTitles: true,
-            interval: days.length <= 14
-                ? 3
-                : days.length <= 30
-                ? 7
-                : 15,
+            interval: 1,
             reservedSize: 34,
             getTitlesWidget: (value, meta) {
+              // Counted back from the last day, which always has a label;
+              // the axis default printed it on top of its neighbour.
+              final step = days.length <= 7
+                  ? 1
+                  : days.length <= 14
+                  ? 3
+                  : days.length <= 30
+                  ? 7
+                  : 15;
+              if ((days.length - 1 - value.round()) % step != 0) {
+                return const SizedBox.shrink();
+              }
               final day = days[value.round().clamp(0, days.length - 1)];
               final isToday = isSameDay(day, today);
               final label = '${day.day} ${_shortMonth(day)}';
@@ -1311,7 +1385,7 @@ class _UsageTrendState extends State<_UsageTrend> {
           color: theme.colorScheme.primary,
           dotData: FlDotData(
             show: true,
-            checkToShowDot: (spot, _) => spot.y > 0,
+            checkToShowDot: (spot, _) => spot.y > 0 && days.length <= 30,
             getDotPainter: (_, _, _, _) => FlDotCirclePainter(
               radius: 2.6,
               color: theme.colorScheme.surface,
@@ -1349,8 +1423,7 @@ class _UsageTrendState extends State<_UsageTrend> {
     final activeDays = values.where((value) => value > 0).length;
 
     return Container(
-      height: 286,
-      padding: const EdgeInsets.fromLTRB(14, 11, 14, 10),
+      padding: const EdgeInsets.fromLTRB(16, 11, 14, 8),
       decoration: BoxDecoration(
         color: theme.colorScheme.surfaceContainerLow,
         borderRadius: BorderRadius.circular(6),
@@ -1371,7 +1444,7 @@ class _UsageTrendState extends State<_UsageTrend> {
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      '${formatDate(days.first)} – ${formatDate(days.last)} · hasta el día seleccionado',
+                      '${formatDate(days.first)} – ${formatDate(days.last)}',
                       style: theme.textTheme.labelSmall?.copyWith(
                         color: theme.colorScheme.onSurfaceVariant,
                       ),
@@ -1388,9 +1461,15 @@ class _UsageTrendState extends State<_UsageTrend> {
                 ],
                 selected: {range},
                 showSelectedIcon: false,
-                style: const ButtonStyle(
+                style: SegmentedButton.styleFrom(
                   visualDensity: VisualDensity.compact,
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  side: BorderSide(color: theme.colorScheme.outline),
+                  foregroundColor: theme.colorScheme.onSurfaceVariant,
+                  selectedForegroundColor: theme.colorScheme.primary,
+                  selectedBackgroundColor: theme.colorScheme.primary.withValues(
+                    alpha: .14,
+                  ),
                 ),
                 onSelectionChanged: (selection) {
                   _focusedIndex.value = null;
@@ -1459,17 +1538,21 @@ class _UsageTrendState extends State<_UsageTrend> {
                 // The chart repaints on hover and while it animates; the
                 // boundary keeps that from repainting the rest of the page.
                 : RepaintBoundary(
-                    child: LineChart(
-                      _resolveChartData(
-                        theme: theme,
-                        anchor: anchor,
-                        today: today,
-                        days: days,
-                        values: values,
-                        scale: _ChartScale.fromMaximum(maximum),
+                    child: Padding(
+                      // Room for the half of the last date past the axis.
+                      padding: const EdgeInsets.only(right: 20),
+                      child: LineChart(
+                        _resolveChartData(
+                          theme: theme,
+                          anchor: anchor,
+                          today: today,
+                          days: days,
+                          values: values,
+                          scale: _ChartScale.fromMaximum(maximum),
+                        ),
+                        duration: _chartDuration,
+                        curve: Curves.easeOutCubic,
                       ),
-                      duration: _chartDuration,
-                      curve: Curves.easeOutCubic,
                     ),
                   ),
           ),

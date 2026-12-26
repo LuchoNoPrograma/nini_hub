@@ -13,13 +13,13 @@ final class ProcessAccountDeviceAuthActivityRecorder
   Future<void> recordStarted(Profile profile) => runner.addInternalLog(
     summary: 'Vincular ${profile.displayName}',
     status: 'success',
-    output: _isClaude(profile)
-        ? 'Claude Code inició el flujo oficial de acceso.'
-        : 'Codex inició el flujo oficial de código de dispositivo.',
+    output: switch (profile.toolKey) {
+      'claude-cli' => 'Claude Code inició el flujo oficial de acceso.',
+      'agy-cli' => 'Antigravity CLI inició el flujo oficial de acceso.',
+      _ => 'Codex inició el flujo oficial de código de dispositivo.',
+    },
     profileId: profile.id,
-    command: _isClaude(profile)
-        ? 'nini-agents exec ${_spec(profile)} -- auth login'
-        : 'codex app-server account/login/start',
+    command: _startCommand(profile),
   );
 
   @override
@@ -33,12 +33,18 @@ final class ProcessAccountDeviceAuthActivityRecorder
         ? '${_productName(profile)} confirmó la cuenta y guardó la credencial en el perfil.'
         : 'El acceso no fue confirmado.',
     profileId: profile.id,
-    command: _isClaude(profile)
-        ? 'nini-agents exec ${_spec(profile)} -- auth login'
-        : 'codex app-server account/login/completed',
+    command: switch (profile.toolKey) {
+      'claude-cli' => 'nini-agents exec ${_spec(profile)} -- auth login',
+      'agy-cli' => 'nini-agents exec ${_spec(profile)} -- acp --login',
+      _ => 'codex app-server account/login/completed',
+    },
   );
 
-  static bool _isClaude(Profile profile) => profile.toolKey == 'claude-cli';
+  static String _startCommand(Profile profile) => switch (profile.toolKey) {
+    'claude-cli' => 'nini-agents exec ${_spec(profile)} -- auth login',
+    'agy-cli' => 'nini-agents exec ${_spec(profile)} -- acp --login',
+    _ => 'codex app-server account/login/start',
+  };
 
   static String _productName(Profile profile) =>
       profileProviderOrNull(profile.toolKey)?.productName ?? 'Codex';

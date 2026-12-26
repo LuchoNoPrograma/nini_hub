@@ -65,7 +65,19 @@ final class HeartbeatPolicy {
     String? expectedLimitId,
     String? expectedWindowType,
   }) {
+    final normalizedLimitId = expectedLimitId?.trim().toLowerCase();
+    final normalizedWindowType = expectedWindowType?.trim().toLowerCase();
     var matching = snapshot.windows.where((window) {
+      if (normalizedLimitId != null &&
+          normalizedLimitId.isNotEmpty &&
+          window.limitId.trim().toLowerCase() != normalizedLimitId) {
+        return false;
+      }
+      if (normalizedWindowType != null &&
+          normalizedWindowType.isNotEmpty &&
+          window.windowType.trim().toLowerCase() != normalizedWindowType) {
+        return false;
+      }
       final duration = window.windowDurationMinutes;
       return duration != null && duration > 0;
     }).toList();
@@ -80,24 +92,6 @@ final class HeartbeatPolicy {
       matching = matching.where((window) {
         return (window.windowDurationMinutes! - selectedDuration).abs() <= 60;
       }).toList();
-    }
-    final normalizedLimitId = expectedLimitId?.trim().toLowerCase();
-    if (normalizedLimitId != null && normalizedLimitId.isNotEmpty) {
-      matching = matching
-          .where(
-            (window) =>
-                window.limitId.trim().toLowerCase() == normalizedLimitId,
-          )
-          .toList();
-    }
-    final normalizedWindowType = expectedWindowType?.trim().toLowerCase();
-    if (normalizedWindowType != null && normalizedWindowType.isNotEmpty) {
-      matching = matching
-          .where(
-            (window) =>
-                window.windowType.trim().toLowerCase() == normalizedWindowType,
-          )
-          .toList();
     }
     if (matching.isEmpty) return null;
     matching.sort((left, right) {
@@ -172,9 +166,12 @@ final class HeartbeatPolicy {
     required HeartbeatObservation current,
     required HeartbeatObservation? previous,
     HeartbeatQuotaGuard quotaGuard = HeartbeatQuotaGuard.clear,
+    bool quotaRefreshOnly = false,
     required DateTime now,
   }) {
     final currentTime = now.toUtc();
+    final isProviderWindow =
+        current.limitId == 'claude' || current.limitId == 'antigravity';
     final verifiedIdentity = state.effectiveVerifiedIdentity;
     final verifiedReset = state.verifiedResetAt;
     final identityStillVerified =
@@ -202,7 +199,7 @@ final class HeartbeatPolicy {
         ),
         result: HeartbeatRunResult(
           outcome: HeartbeatOutcome.skipped,
-          message: 'El ciclo de Codex ya está activo y verificado.',
+          message: 'El ciclo ya está activo y verificado.',
           verifiedResetAt: verifiedReset,
         ),
         nextProbeAt: verifiedReset.add(resetProbeMargin),
@@ -235,13 +232,14 @@ final class HeartbeatPolicy {
           current,
           status: HeartbeatStatus.active,
           message:
-              'El límite largo de Codex está agotado; no se enviará un '
+              'El límite de larga duración está agotado. Se omitirá el '
               'heartbeat.',
           clearRetry: true,
         ),
         result: const HeartbeatRunResult(
           outcome: HeartbeatOutcome.skipped,
-          message: 'El límite largo está agotado; se esperará a su reinicio.',
+          message:
+              'El límite de larga duración está agotado hasta su reinicio.',
         ),
         nextProbeAt: nextProbe,
         usePlannedTime: reset != null && reset.isAfter(currentTime),
@@ -250,7 +248,7 @@ final class HeartbeatPolicy {
 
     final used = current.usedPercent;
     final reset = current.resetsAt;
-    if (used == null || used > virginUsageThreshold) {
+    if (used == null || used > (isProviderWindow ? 0 : virginUsageThreshold)) {
       final nextProbe =
           used != null && reset != null && reset.isAfter(currentTime)
           ? reset.add(resetProbeMargin)
@@ -262,12 +260,12 @@ final class HeartbeatPolicy {
           status: HeartbeatStatus.active,
           message: used == null
               ? 'La cuota no informó porcentaje; no se enviará un heartbeat.'
-              : 'El ciclo de Codex ya registra uso.',
+              : 'El ciclo ya registra uso.',
           clearRetry: true,
         ),
         result: const HeartbeatRunResult(
           outcome: HeartbeatOutcome.skipped,
-          message: 'El ciclo de Codex ya registra actividad.',
+          message: 'El ciclo ya registra actividad.',
         ),
         nextProbeAt: nextProbe,
         usePlannedTime: nextProbe != null,
@@ -295,6 +293,57 @@ final class HeartbeatPolicy {
     final clearlyInactive = reset == null || !reset.isAfter(currentTime);
     final resetTransition = _isResetTransition(previous, current, currentTime);
     final floatingProjection = _isFloatingProjection(previous, current);
+    final previousReset = previous?.resetsAt;
+    final becameInactive =
+        clearlyInactive &&
+        previous != null &&
+        ((previousReset != null &&
+                previousReset.isAfter(previous.observedAt)) ||
+            (previous.usedPercent ?? 0) > 0);
+    final lastSuccess = retainedState.lastSuccessAt;
+    if (lastSuccess != null &&
+        currentTime.isBefore(
+          lastSuccess.add(Duration(minutes: current.windowDurationMinutes)),
+        ) &&
+        retainedState.status == HeartbeatStatus.unverified &&
+        !becameInactive &&
+        !resetTransition) {
+      return SkipHeartbeatDecision(
+        state: _observedState(
+          retainedState,
+          current,
+          status: HeartbeatStatus.unverified,
+          message: 'Solicitud enviada. El reinicio aún no se ha confirmado.',
+        ),
+        result: const HeartbeatRunResult(
+          outcome: HeartbeatOutcome.skipped,
+          message: 'Se espera la confirmación de la ventana.',
+        ),
+        nextProbeAt: lastSuccess.add(
+          Duration(minutes: current.windowDurationMinutes),
+        ),
+        usePlannedTime: true,
+      );
+    }
+    if (quotaRefreshOnly &&
+        !becameInactive &&
+        !resetTransition &&
+        !floatingProjection) {
+      return SkipHeartbeatDecision(
+        state: _observedState(
+          retainedState,
+          current,
+          status: HeartbeatStatus.observing,
+          message: 'Cuota actualizada sin cambio de ciclo.',
+        ),
+        result: const HeartbeatRunResult(
+          outcome: HeartbeatOutcome.skipped,
+          message: 'La consulta de cuota no detectó un reinicio.',
+        ),
+        nextProbeAt: currentTime,
+        usePlannedTime: true,
+      );
+    }
     if (!clearlyInactive && !resetTransition && !floatingProjection) {
       final sampleAge = previous == null
           ? Duration.zero

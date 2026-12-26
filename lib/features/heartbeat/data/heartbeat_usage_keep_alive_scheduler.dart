@@ -2,6 +2,7 @@ import 'package:nini_hub/core/process/process_runner.dart';
 import 'package:nini_hub/features/heartbeat/data/dart_heartbeat_scheduler.dart';
 import 'package:nini_hub/features/heartbeat/domain/heartbeat.dart';
 import 'package:nini_hub/features/profiles/domain/profile.dart';
+import 'package:nini_hub/features/profiles/domain/profile_provider.dart';
 import 'package:nini_hub/features/usage/domain/usage.dart';
 import 'package:nini_hub/features/usage/domain/usage_ports.dart';
 
@@ -39,7 +40,12 @@ final class HeartbeatUsageKeepAliveScheduler
     required Profile profile,
     required UsageSnapshot snapshot,
   }) {
-    if (profile.toolKey != 'codex') return false;
+    if (profileProviderOrNull(profile.toolKey)?.heartbeatModel == null ||
+        !profile.isAvailable ||
+        profile.isDeactivated ||
+        !profile.hasAuthFile) {
+      return false;
+    }
     return scheduler.enqueueBackgroundOperation(
       profileId: profile.id,
       operation: () =>

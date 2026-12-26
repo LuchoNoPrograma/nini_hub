@@ -145,6 +145,10 @@ final class ActivityController extends Notifier<ActivityState> {
     state = state.copyWith(statusFilter: statusFilter);
   }
 
+  void setProfileFilter(String? profileId) {
+    state = state.copyWith(profileFilter: profileId);
+  }
+
   void selectLog(String logId) {
     state = state.copyWith(selectedLogId: logId);
   }
@@ -182,6 +186,7 @@ final class ActivityController extends Notifier<ActivityState> {
       isInitialized: true,
       search: state.search,
       statusFilter: state.statusFilter,
+      profileFilter: state.profileFilter,
       selectedLogId: state.selectedLogId,
       operation: operation,
     );

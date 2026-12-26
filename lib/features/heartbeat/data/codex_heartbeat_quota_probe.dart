@@ -2,7 +2,20 @@ import 'package:nini_hub/features/heartbeat/domain/heartbeat_ports.dart';
 import 'package:nini_hub/features/profiles/domain/profile.dart';
 import 'package:nini_hub/features/usage/data/usage_mapper.dart';
 import 'package:nini_hub/features/usage/domain/usage.dart';
+import 'package:nini_hub/features/usage/domain/usage_ports.dart';
 import 'package:nini_hub/providers/codex/codex_app_server_client.dart';
+
+final class ProviderHeartbeatQuotaProbe implements HeartbeatQuotaProbe {
+  ProviderHeartbeatQuotaProbe(this.usage);
+
+  final UsageProvider usage;
+  final _codex = CodexHeartbeatQuotaProbe();
+
+  @override
+  Future<UsageSnapshot> probe(Profile profile) => profile.toolKey == 'codex'
+      ? _codex.probe(profile)
+      : usage.refresh(profile);
+}
 
 typedef CodexHeartbeatClientFactory =
     CodexAppServerClient Function(Duration timeout);

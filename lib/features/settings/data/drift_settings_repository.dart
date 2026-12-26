@@ -17,6 +17,7 @@ final class DriftSettingsRepository implements SettingsRepository {
   static const _compactCardsKey = 'compact_cards';
   static const _weeklyKeepAliveEnabledKey = 'weekly_keep_alive_enabled';
   static const _keepTerminalOpenAfterExitKey = 'keep_terminal_open_after_exit';
+  static const _spendExpiringResetsKey = 'spend_expiring_resets';
   static const _profilesRootPathKey = 'profiles_root_path';
 
   final AppDatabase _database;
@@ -40,6 +41,9 @@ final class DriftSettingsRepository implements SettingsRepository {
       _keepTerminalOpenAfterExitKey,
     );
     final profilesRoot = await _database.setting(_profilesRootPathKey);
+    final spendExpiringResets = await _database.setting(
+      _spendExpiringResetsKey,
+    );
     final fontScale =
         double.tryParse(storedFontScale ?? '') ??
         AppPreferences.defaults.fontScale;
@@ -59,6 +63,7 @@ final class DriftSettingsRepository implements SettingsRepository {
       compactCards: compactCards == 'true',
       weeklyKeepAliveEnabled: weeklyKeepAliveEnabled != 'false',
       keepTerminalOpenAfterExit: keepTerminalOpenAfterExit != 'false',
+      spendExpiringResets: spendExpiringResets != 'false',
       profilesRoot: profilesRoot ?? AppPreferences.defaults.profilesRoot,
     );
   }
@@ -99,6 +104,10 @@ final class DriftSettingsRepository implements SettingsRepository {
         _database.saveSetting(
           _keepTerminalOpenAfterExitKey,
           preferences.keepTerminalOpenAfterExit.toString(),
+        ),
+        _database.saveSetting(
+          _spendExpiringResetsKey,
+          preferences.spendExpiringResets.toString(),
         ),
         _database.saveSetting(_profilesRootPathKey, preferences.profilesRoot),
       ]);

@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:nini_hub/core/widgets/app_primitives.dart';
+import 'package:nini_hub/features/profiles/domain/profile_provider.dart';
 import 'package:nini_hub/features/profiles/presentation/profile_provider_icon.dart';
 import 'package:nini_hub/features/workspaces/domain/workspace.dart';
 import 'package:nini_hub/features/workspaces/presentation/controllers/workspace_controller.dart';
@@ -50,6 +52,11 @@ class LaunchAgentDialog extends StatefulWidget {
 
 class _LaunchAgentDialogState extends State<LaunchAgentDialog> {
   final workspaceSearchController = TextEditingController();
+  final accountSearchController = TextEditingController();
+  final accountSearchFocus = FocusNode();
+  String accountQuery = '';
+  String? toolFilter;
+  _AccountSort accountSort = _AccountSort.availability;
   String? workspaceId;
   String? profileId;
   String workspaceQuery = '';
@@ -68,12 +75,7 @@ class _LaunchAgentDialogState extends State<LaunchAgentDialog> {
         return;
       }
     }
-    for (final profile in widget.profiles) {
-      if (profile.canLaunch) {
-        profileId = profile.id;
-        break;
-      }
-    }
+    _selectFirstVisibleProfile();
   }
 
   @override
@@ -111,6 +113,83 @@ class _LaunchAgentDialogState extends State<LaunchAgentDialog> {
               workspace.path.toLowerCase().contains(query),
         )
         .toList();
+  }
+
+  /// Accounts matching the search and the tool filter, in the chosen order.
+  /// Those that cannot be launched always go last.
+  List<LaunchProfileOption> get visibleProfiles {
+    final query = accountQuery.trim().toLowerCase();
+    return widget.profiles
+        .where(
+          (profile) =>
+              (toolFilter == null || profile.toolKey == toolFilter) &&
+              (query.isEmpty ||
+                  profile.displayName.toLowerCase().contains(query) ||
+                  profile.subtitle.toLowerCase().contains(query)),
+        )
+        .toList()
+      ..sort((left, right) {
+        if (left.canLaunch != right.canLaunch) return left.canLaunch ? -1 : 1;
+        if (accountSort == _AccountSort.availability) {
+          final availability = (right.availablePercent ?? -1).compareTo(
+            left.availablePercent ?? -1,
+          );
+          if (availability != 0) return availability;
+        }
+        final name = left.displayName.toLowerCase().compareTo(
+          right.displayName.toLowerCase(),
+        );
+        if (name != 0) return name;
+        return left.id.compareTo(right.id);
+      });
+  }
+
+  void _selectFirstVisibleProfile() {
+    profileId = null;
+    for (final profile in visibleProfiles) {
+      if (profile.canLaunch) {
+        profileId = profile.id;
+        return;
+      }
+    }
+  }
+
+  /// Applies a search or filter change. The selection never stays on an
+  /// account that is no longer listed: Enter would launch something unseen.
+  void _filterProfiles(VoidCallback change) {
+    setState(() {
+      change();
+      if (!visibleProfiles.any((profile) => profile.id == profileId)) {
+        _selectFirstVisibleProfile();
+      }
+    });
+  }
+
+  void _clearAccountSearch() {
+    accountSearchController.clear();
+    _filterProfiles(() => accountQuery = '');
+  }
+
+  void _moveProfile(int step) {
+    final ids = [
+      for (final profile in visibleProfiles)
+        if (profile.canLaunch) profile.id,
+    ];
+    final next = _nextId(ids, profileId, step);
+    if (next != null) setState(() => profileId = next);
+  }
+
+  void _moveWorkspace(int step) {
+    final ids = [for (final workspace in visibleWorkspaces) workspace.id];
+    final next = _nextId(ids, workspaceId, step);
+    if (next != null) setState(() => workspaceId = next);
+  }
+
+  static String? _nextId(List<String> ids, String? current, int step) {
+    if (ids.isEmpty) return null;
+    final index = current == null ? -1 : ids.indexOf(current);
+    if (index < 0) return step > 0 ? ids.first : ids.last;
+    return ids[(index + step).clamp(0, ids.length - 1)];
   }
 
   void _searchWorkspaces(String value) {
@@ -174,6 +253,8 @@ class _LaunchAgentDialogState extends State<LaunchAgentDialog> {
   @override
   void dispose() {
     workspaceSearchController.dispose();
+    accountSearchController.dispose();
+    accountSearchFocus.dispose();
     super.dispose();
   }
 
@@ -183,6 +264,23 @@ class _LaunchAgentDialogState extends State<LaunchAgentDialog> {
     final width = viewport.width * .84;
     final height = viewport.height * .68;
     final launching = workspaceState.isLaunching;
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.enter, control: true): _launch,
+        const SingleActivator(LogicalKeyboardKey.keyK, control: true):
+            accountSearchFocus.requestFocus,
+      },
+      child: _dialog(context, viewport, width, height, launching),
+    );
+  }
+
+  Widget _dialog(
+    BuildContext context,
+    Size viewport,
+    double width,
+    double height,
+    bool launching,
+  ) {
     return AlertDialog(
       insetPadding: EdgeInsets.symmetric(
         horizontal: viewport.width * .04,
@@ -214,6 +312,11 @@ class _LaunchAgentDialogState extends State<LaunchAgentDialog> {
               const SizedBox(height: 8),
             ],
             Expanded(child: _pickers(height)),
+            const SizedBox(height: 10),
+            _LaunchSummary(
+              workspace: selectedWorkspace,
+              profile: selectedProfile,
+            ),
           ],
         ),
       ),
@@ -255,15 +358,29 @@ class _LaunchAgentDialogState extends State<LaunchAgentDialog> {
         onSelected: (value) => setState(() => workspaceId = value.id),
         onSearch: _searchWorkspaces,
         onClearSearch: _clearWorkspaceSearch,
+        onMove: _moveWorkspace,
+        onSubmit: _launch,
         onAdd: _addWorkspace,
         onRename: _renameWorkspace,
         onRemove: _removeWorkspace,
       );
       final accountPanel = _AccountPickerPanel(
         key: const Key('launch-account-panel'),
-        profiles: widget.profiles,
+        profiles: visibleProfiles,
+        allProfiles: widget.profiles,
         selectedId: profileId,
+        searchController: accountSearchController,
+        searchFocus: accountSearchFocus,
+        query: accountQuery,
+        toolFilter: toolFilter,
+        sort: accountSort,
         onSelected: (value) => setState(() => profileId = value.id),
+        onSearch: (value) => _filterProfiles(() => accountQuery = value),
+        onClearSearch: _clearAccountSearch,
+        onToolFilter: (value) => _filterProfiles(() => toolFilter = value),
+        onSort: (value) => setState(() => accountSort = value),
+        onMove: _moveProfile,
+        onSubmit: _launch,
       );
 
       if (useColumns) {
@@ -346,6 +463,8 @@ class _WorkspacePickerPanel extends StatelessWidget {
     required this.onSelected,
     required this.onSearch,
     required this.onClearSearch,
+    required this.onMove,
+    required this.onSubmit,
     required this.onAdd,
     required this.onRename,
     required this.onRemove,
@@ -360,6 +479,8 @@ class _WorkspacePickerPanel extends StatelessWidget {
   final ValueChanged<Workspace> onSelected;
   final ValueChanged<String> onSearch;
   final VoidCallback onClearSearch;
+  final ValueChanged<int> onMove;
+  final VoidCallback onSubmit;
   final VoidCallback onAdd;
   final ValueChanged<Workspace> onRename;
   final ValueChanged<Workspace> onRemove;
@@ -379,27 +500,14 @@ class _WorkspacePickerPanel extends StatelessWidget {
             child: Row(
               children: [
                 const SizedBox(width: 12),
-                Text('Workspaces', style: theme.textTheme.titleMedium),
-                const SizedBox(width: 14),
                 Expanded(
-                  child: TextField(
-                    key: const Key('launch-workspace-search'),
-                    controller: searchController,
-                    onChanged: onSearch,
-                    decoration: InputDecoration(
-                      hintText: 'Buscar por nombre o ruta',
-                      prefixIcon: const Icon(Icons.search, size: 15),
-                      suffixIcon: query.isEmpty
-                          ? null
-                          : IconButton(
-                              tooltip: 'Limpiar búsqueda',
-                              onPressed: onClearSearch,
-                              icon: const Icon(Icons.close, size: 15),
-                            ),
-                    ),
+                  child: Text(
+                    'Workspaces',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.titleMedium,
                   ),
                 ),
-                const SizedBox(width: 6),
                 AppIconButton(
                   icon: Icons.create_new_folder_outlined,
                   tooltip: 'Añadir workspace',
@@ -409,6 +517,17 @@ class _WorkspacePickerPanel extends StatelessWidget {
               ],
             ),
           ),
+          _PickerSearchField(
+            fieldKey: const Key('launch-workspace-search'),
+            controller: searchController,
+            hintText: 'Buscar por nombre o ruta',
+            query: query,
+            onChanged: onSearch,
+            onClear: onClearSearch,
+            onMove: onMove,
+            onSubmit: onSubmit,
+          ),
+          const SizedBox(height: 8),
           Divider(height: 1, color: theme.colorScheme.outline),
           Expanded(
             child: workspaces.isEmpty
@@ -477,14 +596,39 @@ class _WorkspacePickerPanel extends StatelessWidget {
 class _AccountPickerPanel extends StatefulWidget {
   const _AccountPickerPanel({
     required this.profiles,
+    required this.allProfiles,
     required this.selectedId,
+    required this.searchController,
+    required this.searchFocus,
+    required this.query,
+    required this.toolFilter,
+    required this.sort,
     required this.onSelected,
+    required this.onSearch,
+    required this.onClearSearch,
+    required this.onToolFilter,
+    required this.onSort,
+    required this.onMove,
+    required this.onSubmit,
     super.key,
   });
 
+  /// Accounts to list, already filtered and sorted.
   final List<LaunchProfileOption> profiles;
+  final List<LaunchProfileOption> allProfiles;
   final String? selectedId;
+  final TextEditingController searchController;
+  final FocusNode searchFocus;
+  final String query;
+  final String? toolFilter;
+  final _AccountSort sort;
   final ValueChanged<LaunchProfileOption> onSelected;
+  final ValueChanged<String> onSearch;
+  final VoidCallback onClearSearch;
+  final ValueChanged<String?> onToolFilter;
+  final ValueChanged<_AccountSort> onSort;
+  final ValueChanged<int> onMove;
+  final VoidCallback onSubmit;
 
   @override
   State<_AccountPickerPanel> createState() => _AccountPickerPanelState();
@@ -493,22 +637,21 @@ class _AccountPickerPanel extends StatefulWidget {
 enum _AccountSort { name, availability }
 
 class _AccountPickerPanelState extends State<_AccountPickerPanel> {
-  static const itemExtent = 84.0;
-  static const itemSpacing = 2.0;
-  static const gridPadding = 5.0;
+  static const listPadding = 5.0;
 
   final scrollController = ScrollController();
   String? scrolledSelectionId;
-  int? scrolledColumnCount;
-  _AccountSort sort = _AccountSort.name;
 
   @override
   void didUpdateWidget(covariant _AccountPickerPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
-    // The caller passes a new list on every account snapshot. Only a change in
-    // which accounts are listed may bring the selection back into view;
-    // otherwise the list would scroll by itself while the user is browsing it.
-    if (!_sameProfileIds(oldWidget.profiles, widget.profiles)) {
+    // The caller passes a new list on every account snapshot. Only a change
+    // the user made, or in which accounts exist, may bring the selection back
+    // into view; otherwise the list would scroll by itself while browsing it.
+    if (oldWidget.query != widget.query ||
+        oldWidget.toolFilter != widget.toolFilter ||
+        oldWidget.sort != widget.sort ||
+        !_sameProfileIds(oldWidget.allProfiles, widget.allProfiles)) {
       scrolledSelectionId = null;
     }
   }
@@ -525,22 +668,14 @@ class _AccountPickerPanelState extends State<_AccountPickerPanel> {
     return true;
   }
 
-  void _scrollToSelection(
-    int columnCount,
-    List<LaunchProfileOption> sortedProfiles,
-  ) {
+  void _scrollToSelection(double itemExtent) {
     final selectedId = widget.selectedId;
-    if (selectedId == null ||
-        (scrolledSelectionId == selectedId &&
-            scrolledColumnCount == columnCount)) {
-      return;
-    }
-    final index = sortedProfiles.indexWhere(
+    if (selectedId == null || scrolledSelectionId == selectedId) return;
+    final index = widget.profiles.indexWhere(
       (profile) => profile.id == selectedId,
     );
     if (index < 0) return;
     scrolledSelectionId = selectedId;
-    scrolledColumnCount = columnCount;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted ||
           widget.selectedId != selectedId ||
@@ -548,8 +683,7 @@ class _AccountPickerPanelState extends State<_AccountPickerPanel> {
         return;
       }
       final position = scrollController.position;
-      final itemStart =
-          gridPadding + (index ~/ columnCount) * (itemExtent + itemSpacing);
+      final itemStart = listPadding + index * itemExtent;
       final itemEnd = itemStart + itemExtent;
       final viewportStart = position.pixels;
       final viewportEnd = viewportStart + position.viewportDimension;
@@ -561,7 +695,7 @@ class _AccountPickerPanelState extends State<_AccountPickerPanel> {
           .toDouble();
       scrollController.animateTo(
         target,
-        duration: const Duration(milliseconds: 260),
+        duration: const Duration(milliseconds: 160),
         curve: Curves.easeOutCubic,
       );
     });
@@ -576,20 +710,8 @@ class _AccountPickerPanelState extends State<_AccountPickerPanel> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final sortedProfiles = [...widget.profiles]
-      ..sort((left, right) {
-        if (sort == _AccountSort.availability) {
-          final availability = (right.availablePercent ?? -1).compareTo(
-            left.availablePercent ?? -1,
-          );
-          if (availability != 0) return availability;
-        }
-        final name = left.displayName.toLowerCase().compareTo(
-          right.displayName.toLowerCase(),
-        );
-        if (name != 0) return name;
-        return left.id.compareTo(right.id);
-      });
+    final itemExtent = _PickerRow.heightOf(context);
+    _scrollToSelection(itemExtent);
     return Container(
       decoration: BoxDecoration(
         border: Border.all(color: theme.colorScheme.outline),
@@ -605,48 +727,37 @@ class _AccountPickerPanelState extends State<_AccountPickerPanel> {
                 Expanded(
                   child: Text(
                     'Cuenta para lanzar',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: theme.textTheme.titleMedium,
                   ),
                 ),
-                Text(
-                  '${widget.profiles.length}',
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(width: 4),
                 SizedBox(
                   width: 34,
                   height: 34,
                   child: PopupMenuButton<_AccountSort>(
                     tooltip: 'Ordenar cuentas',
                     popUpAnimationStyle: appMenuAnimationStyle,
-                    initialValue: sort,
+                    initialValue: widget.sort,
                     icon: Icon(
-                      sort == _AccountSort.name
+                      widget.sort == _AccountSort.name
                           ? Icons.sort_by_alpha
                           : Icons.percent,
                       size: 17,
                     ),
                     padding: EdgeInsets.zero,
                     position: PopupMenuPosition.under,
-                    onSelected: (value) {
-                      if (value == sort) return;
-                      setState(() {
-                        sort = value;
-                        scrolledSelectionId = null;
-                      });
-                    },
+                    onSelected: widget.onSort,
                     itemBuilder: (context) => [
                       CheckedPopupMenuItem(
-                        value: _AccountSort.name,
-                        checked: sort == _AccountSort.name,
-                        child: const Text('Nombre (A-Z)'),
+                        value: _AccountSort.availability,
+                        checked: widget.sort == _AccountSort.availability,
+                        child: const Text('Disponibilidad'),
                       ),
                       CheckedPopupMenuItem(
-                        value: _AccountSort.availability,
-                        checked: sort == _AccountSort.availability,
-                        child: const Text('Disponibilidad'),
+                        value: _AccountSort.name,
+                        checked: widget.sort == _AccountSort.name,
+                        child: const Text('Nombre (A-Z)'),
                       ),
                     ],
                   ),
@@ -655,54 +766,300 @@ class _AccountPickerPanelState extends State<_AccountPickerPanel> {
               ],
             ),
           ),
+          _PickerSearchField(
+            fieldKey: const Key('launch-account-search'),
+            controller: widget.searchController,
+            focusNode: widget.searchFocus,
+            autofocus: true,
+            hintText: 'Buscar por cuenta o correo',
+            query: widget.query,
+            onChanged: widget.onSearch,
+            onClear: widget.onClearSearch,
+            onMove: widget.onMove,
+            onSubmit: widget.onSubmit,
+          ),
+          _ToolFilterBar(
+            profiles: widget.allProfiles,
+            selected: widget.toolFilter,
+            onSelected: widget.onToolFilter,
+          ),
           Divider(height: 1, color: theme.colorScheme.outline),
           Expanded(
             child: widget.profiles.isEmpty
-                ? const Center(child: Text('Sin cuentas disponibles'))
-                : LayoutBuilder(
-                    builder: (context, constraints) {
-                      final columnCount = constraints.maxWidth >= 620 ? 2 : 1;
-                      _scrollToSelection(columnCount, sortedProfiles);
-                      return GridView.builder(
-                        key: const Key('launch-account-list'),
-                        controller: scrollController,
-                        padding: const EdgeInsets.all(gridPadding),
-                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: columnCount,
-                          mainAxisExtent: itemExtent,
-                          crossAxisSpacing: itemSpacing,
-                          mainAxisSpacing: itemSpacing,
+                ? Center(
+                    child: Text(
+                      widget.allProfiles.isEmpty
+                          ? 'Sin cuentas disponibles'
+                          : 'Sin coincidencias',
+                    ),
+                  )
+                : ListView.builder(
+                    key: const Key('launch-account-list'),
+                    controller: scrollController,
+                    padding: const EdgeInsets.symmetric(vertical: listPadding),
+                    itemExtent: itemExtent,
+                    itemCount: widget.profiles.length,
+                    itemBuilder: (context, index) {
+                      final profile = widget.profiles[index];
+                      // The key sits on the item root so a reordered item
+                      // keeps its state instead of being rebuilt.
+                      return Opacity(
+                        key: ValueKey('launch-account-${profile.id}'),
+                        opacity: profile.canLaunch ? 1 : .46,
+                        child: _PickerRow(
+                          selected: profile.id == widget.selectedId,
+                          onTap: profile.canLaunch
+                              ? () => widget.onSelected(profile)
+                              : null,
+                          leading: ProfileProviderIcon(
+                            toolKey: profile.toolKey,
+                            size: 24,
+                          ),
+                          title: profile.displayName,
+                          subtitle: profile.subtitle,
+                          trailing: _LaunchAvailability(profile: profile),
                         ),
-                        itemCount: sortedProfiles.length,
-                        itemBuilder: (context, index) {
-                          final profile = sortedProfiles[index];
-                          final selected = profile.id == widget.selectedId;
-                          // The key sits on the item root so a reordered item
-                          // keeps its state instead of being rebuilt.
-                          return Opacity(
-                            key: ValueKey('launch-account-${profile.id}'),
-                            opacity: profile.canLaunch ? 1 : .46,
-                            child: _PickerRow(
-                              selected: selected,
-                              onTap: profile.canLaunch
-                                  ? () => widget.onSelected(profile)
-                                  : null,
-                              leading: ProfileProviderIcon(
-                                toolKey: profile.toolKey,
-                                size: 24,
-                              ),
-                              title: profile.displayName,
-                              subtitle: profile.subtitle,
-                              footer: _LaunchAvailability(profile: profile),
-                            ),
-                          );
-                        },
                       );
                     },
                   ),
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Narrows the accounts to one tool. Tools without accounts are left out.
+class _ToolFilterBar extends StatelessWidget {
+  const _ToolFilterBar({
+    required this.profiles,
+    required this.selected,
+    required this.onSelected,
+  });
+
+  final List<LaunchProfileOption> profiles;
+  final String? selected;
+  final ValueChanged<String?> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final counts = <String, int>{};
+    for (final profile in profiles) {
+      counts.update(profile.toolKey, (count) => count + 1, ifAbsent: () => 1);
+    }
+    if (counts.length < 2) return const SizedBox(height: 8);
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+        child: Row(
+          children: [
+            _ToolFilterButton(
+              key: const Key('launch-tool-all'),
+              tooltip: 'Mostrar todas las cuentas',
+              count: profiles.length,
+              leading: Text(
+                'Todas',
+                style: Theme.of(context).textTheme.labelMedium,
+              ),
+              selected: selected == null,
+              onTap: () => onSelected(null),
+            ),
+            for (final provider in supportedProfileProviders)
+              if (counts[provider.toolKey] case final count?) ...[
+                const SizedBox(width: 6),
+                _ToolFilterButton(
+                  key: ValueKey('launch-tool-${provider.toolKey}'),
+                  tooltip: 'Mostrar solo ${provider.productName}',
+                  count: count,
+                  leading: ProfileProviderIcon(
+                    toolKey: provider.toolKey,
+                    size: 16,
+                  ),
+                  selected: selected == provider.toolKey,
+                  onTap: () => onSelected(
+                    selected == provider.toolKey ? null : provider.toolKey,
+                  ),
+                ),
+              ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ToolFilterButton extends StatelessWidget {
+  const _ToolFilterButton({
+    required this.tooltip,
+    required this.count,
+    required this.leading,
+    required this.selected,
+    required this.onTap,
+    super.key,
+  });
+
+  final String tooltip;
+  final int count;
+  final Widget leading;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Tooltip(
+      message: tooltip,
+      child: Semantics(
+        button: true,
+        selected: selected,
+        child: Material(
+          color: selected
+              ? theme.colorScheme.primary.withValues(alpha: .12)
+              : Colors.transparent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(6),
+            side: BorderSide(
+              color: selected
+                  ? theme.colorScheme.primary
+                  : theme.colorScheme.outline,
+            ),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              child: Row(
+                children: [
+                  leading,
+                  const SizedBox(width: 7),
+                  Text(
+                    '$count',
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: selected
+                          ? theme.colorScheme.primary
+                          : theme.colorScheme.onSurfaceVariant,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Search field that also drives its list: arrows move the selection and Enter
+/// launches, so the keyboard never has to leave it.
+class _PickerSearchField extends StatelessWidget {
+  const _PickerSearchField({
+    required this.fieldKey,
+    required this.controller,
+    required this.hintText,
+    required this.query,
+    required this.onChanged,
+    required this.onClear,
+    required this.onMove,
+    required this.onSubmit,
+    this.focusNode,
+    this.autofocus = false,
+  });
+
+  final Key fieldKey;
+  final TextEditingController controller;
+  final String hintText;
+  final String query;
+  final ValueChanged<String> onChanged;
+  final VoidCallback onClear;
+  final ValueChanged<int> onMove;
+  final VoidCallback onSubmit;
+  final FocusNode? focusNode;
+  final bool autofocus;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 10),
+    child: CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.arrowDown): () => onMove(1),
+        const SingleActivator(LogicalKeyboardKey.arrowUp): () => onMove(-1),
+      },
+      child: TextField(
+        key: fieldKey,
+        controller: controller,
+        focusNode: focusNode,
+        autofocus: autofocus,
+        onChanged: onChanged,
+        // Keeps the focus here when the launch fails and the dialog stays.
+        onEditingComplete: () {},
+        onSubmitted: (_) => onSubmit(),
+        decoration: InputDecoration(
+          hintText: hintText,
+          prefixIcon: const Icon(Icons.search, size: 15),
+          suffixIcon: query.isEmpty
+              ? null
+              : IconButton(
+                  tooltip: 'Limpiar búsqueda',
+                  onPressed: onClear,
+                  icon: const Icon(Icons.close, size: 15),
+                ),
+        ),
+      ),
+    ),
+  );
+}
+
+/// Says exactly what the launch button will open, next to the keys for it.
+class _LaunchSummary extends StatelessWidget {
+  const _LaunchSummary({required this.workspace, required this.profile});
+
+  final Workspace? workspace;
+  final LaunchProfileOption? profile;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final workspace = this.workspace;
+    final profile = this.profile;
+    final ready = workspace != null && profile != null;
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            ready
+                // Several tools often share the account name.
+                ? 'Se abrirá ${profile.displayName} '
+                      '(${profileProvider(profile.toolKey).productName}) '
+                      'en ${workspace.name}'
+                : workspace == null
+                ? 'Elige un workspace para continuar'
+                : 'Elige una cuenta para continuar',
+            key: const Key('launch-summary'),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: ready
+                  ? theme.colorScheme.onSurface
+                  : theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+        const SizedBox(width: 12),
+        for (final icon in const [Icons.arrow_upward, Icons.arrow_downward])
+          Icon(icon, size: 12, color: theme.colorScheme.onSurfaceVariant),
+        const SizedBox(width: 4),
+        Text(
+          'elegir · Enter lanzar',
+          style: theme.textTheme.labelSmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+      ],
     );
   }
 }
@@ -715,8 +1072,17 @@ class _PickerRow extends StatelessWidget {
     required this.title,
     required this.subtitle,
     this.action,
-    this.footer,
+    this.trailing,
   });
+
+  /// Fits the two lines of text at any text scale.
+  static double heightOf(BuildContext context) {
+    final text = Theme.of(context).textTheme;
+    final scaler = MediaQuery.textScalerOf(context);
+    double line(TextStyle? style) =>
+        scaler.scale(style?.fontSize ?? 12) * (style?.height ?? 1.4);
+    return 24 + line(text.labelLarge) + line(text.labelSmall);
+  }
 
   final bool selected;
   final VoidCallback? onTap;
@@ -724,7 +1090,7 @@ class _PickerRow extends StatelessWidget {
   final String title;
   final String subtitle;
   final Widget? action;
-  final Widget? footer;
+  final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
@@ -740,7 +1106,7 @@ class _PickerRow extends StatelessWidget {
           onTap: onTap,
           borderRadius: BorderRadius.circular(5),
           child: SizedBox(
-            height: footer == null ? 58 : 82,
+            height: heightOf(context),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 9),
               child: Row(
@@ -769,14 +1135,14 @@ class _PickerRow extends StatelessWidget {
                             color: theme.colorScheme.onSurfaceVariant,
                           ),
                         ),
-                        if (footer != null) ...[
-                          const SizedBox(height: 5),
-                          footer!,
-                        ],
                       ],
                     ),
                   ),
                   const SizedBox(width: 6),
+                  if (trailing != null) ...[
+                    trailing!,
+                    const SizedBox(width: 10),
+                  ],
                   if (action != null) ...[action!, const SizedBox(width: 3)],
                   Icon(
                     selected
@@ -813,10 +1179,25 @@ class _LaunchAvailability extends StatelessWidget {
         : remaining <= 25
         ? theme.colorScheme.tertiary
         : theme.colorScheme.primary;
-    return Row(
-      children: [
-        Expanded(
-          child: TweenAnimationBuilder<double>(
+    return SizedBox(
+      width: MediaQuery.textScalerOf(context).scale(92),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          Text(
+            remaining == null
+                ? 'Sin porcentaje'
+                : '${remaining.toStringAsFixed(0)}% disponible',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: color,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 5),
+          TweenAnimationBuilder<double>(
             tween: Tween(
               begin: 0,
               end: remaining == null ? 0 : remaining / 100,
@@ -826,25 +1207,14 @@ class _LaunchAvailability extends StatelessWidget {
             builder: (context, value, _) => LinearProgressIndicator(
               key: ValueKey('launch-account-availability-${profile.id}'),
               value: value,
-              minHeight: 5,
+              minHeight: 4,
               borderRadius: BorderRadius.circular(3),
               color: color,
               backgroundColor: theme.colorScheme.surfaceContainerHighest,
             ),
           ),
-        ),
-        const SizedBox(width: 8),
-        Text(
-          remaining == null
-              ? 'Sin porcentaje'
-              : '${remaining.toStringAsFixed(0)}% disponible',
-          maxLines: 1,
-          style: theme.textTheme.labelSmall?.copyWith(
-            color: color,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 }

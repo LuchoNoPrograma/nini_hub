@@ -281,12 +281,37 @@ void main() {
       ),
       [project],
     );
+    // Warp takes the command from a file instead of its arguments.
+    expect(
+      ProcessRunner.buildWarpTabConfig(
+        target: target,
+        arguments: [...command, '--', '-c', "it's []"],
+        workingDirectory: project,
+        environment: {
+          'MULTICLI_HOME': '/home/nini/Perfiles X',
+          'NINI_AGENTS_HYPER_TITLE_LOCK': '1',
+        },
+        keepOpenAfterExit: false,
+      ),
+      '''
+name = "Nini Hub"
+[[panes]]
+id = "agent"
+type = "terminal"
+directory = "$project"
+commands = ["export MULTICLI_HOME='/home/nini/Perfiles X'", "$target launch codex/ari -- -c 'it'\\\\''s []' ; exit"]
+''',
+    );
   });
 
   test('Linux terminal discovery recognizes Hyper and gsettings values', () {
     expect(
       ProcessRunner.identifyTerminal('/home/nini/.local/bin/hyper-cwd'),
       'hyper',
+    );
+    expect(
+      ProcessRunner.identifyTerminal('/home/nini/.local/lib/warp-oss'),
+      'warp-oss',
     );
     expect(
       ProcessRunner.parseGSettingsString("'/home/nini/.local/bin/hyper-cwd'"),
@@ -809,10 +834,13 @@ void main() {
         ProfileSetupMode.full,
       );
 
-      await tester.tap(find.byType(DropdownButtonFormField<String>).first);
+      expect(find.text('Codex'), findsOneWidget);
+      expect(find.text('Antigravity CLI'), findsOneWidget);
+      final claude = find.byKey(const ValueKey('create-tool-claude-cli'));
+      await tester.ensureVisible(claude);
+      await tester.tap(claude);
       await tester.pumpAndSettle();
-      expect(find.text('Claude · Claude Code'), findsWidgets);
-      expect(find.text('ChatGPT · Codex'), findsWidgets);
+      expect(aliasDecoration().prefixText, 'claude-');
       expect(tester.takeException(), isNull);
     },
   );
@@ -1285,7 +1313,7 @@ void main() {
     );
     expect(
       tester
-          .widget<GridView>(find.byKey(const Key('launch-account-list')))
+          .widget<ListView>(find.byKey(const Key('launch-account-list')))
           .controller!
           .offset,
       greaterThan(0),
@@ -1675,12 +1703,12 @@ void main() {
 
     var ariRect = tester.getRect(find.byKey(const Key('launch-account-ari')));
     var zoeRect = tester.getRect(find.byKey(const Key('launch-account-zoe')));
-    expect(ariRect.top, lessThan(zoeRect.top));
+    expect(zoeRect.top, lessThan(ariRect.top));
     await tester.tap(find.byTooltip('Ordenar cuentas'));
     await tester.pumpAndSettle();
     await tester.tap(
       find.ancestor(
-        of: find.text('Disponibilidad'),
+        of: find.text('Nombre (A-Z)'),
         matching: find.byWidgetPredicate(
           (widget) => widget is CheckedPopupMenuItem,
         ),
@@ -1689,7 +1717,18 @@ void main() {
     await tester.pumpAndSettle();
     ariRect = tester.getRect(find.byKey(const Key('launch-account-ari')));
     zoeRect = tester.getRect(find.byKey(const Key('launch-account-zoe')));
-    expect(zoeRect.top, lessThan(ariRect.top));
+    expect(ariRect.top, lessThan(zoeRect.top));
+
+    final accountSearch = find.byKey(const Key('launch-account-search'));
+    await tester.enterText(accountSearch, 'zoe');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('launch-account-ari')), findsNothing);
+    expect(find.text('Se abrirá Zoe (Codex) en nini_hub'), findsOneWidget);
+    await tester.enterText(accountSearch, '');
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pumpAndSettle();
+    expect(find.text('Se abrirá Ari (Codex) en nini_hub'), findsOneWidget);
 
     await tester.binding.setSurfaceSize(const Size(1400, 900));
     await tester.pumpAndSettle();
@@ -1848,15 +1887,14 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Estadísticas de uso'), findsOneWidget);
-    expect(find.text('Tokens en Agosto 2026'), findsOneWidget);
+    expect(find.text('Agosto 2026'), findsOneWidget);
     expect(find.text('Hoy'), findsAtLeastNWidgets(1));
     expect(find.byType(Dialog), findsNothing);
     expect(find.text(formatFullDate(DateTime(2026, 8, 13))), findsOneWidget);
     expect(find.text('322 M'), findsAtLeastNWidgets(1));
-    expect(find.text('322.242.242 exactos'), findsAtLeastNWidgets(1));
     expect(
       find.byTooltip(formatTokenDetails(322242242)),
-      findsAtLeastNWidgets(2),
+      findsAtLeastNWidgets(1),
     );
     await tester.ensureVisible(
       find.byKey(const ValueKey('calendar-day-2026-8-13')),
@@ -1864,14 +1902,12 @@ void main() {
 
     await tester.tap(find.byKey(const ValueKey('calendar-day-2026-8-13')));
     await tester.pumpAndSettle();
-    expect(find.text('Registros por cuenta'), findsOneWidget);
     expect(find.text('Ari Personal'), findsOneWidget);
-    expect(find.text('Mínimo disponible del día'), findsOneWidget);
-    expect(find.text('100% disponible'), findsOneWidget);
+    expect(find.text('mín. 100% libre'), findsOneWidget);
     expect(
       tester
           .widget<LinearProgressIndicator>(
-            find.byKey(const ValueKey('calendar-availability-ari')),
+            find.byKey(const ValueKey('calendar-tokens-ari')),
           )
           .value,
       1,

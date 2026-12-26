@@ -17,6 +17,7 @@ final class CodexResetCreditConsumer implements UsageResetCreditConsumer {
   Future<ResetCreditOutcome> consume(
     Profile profile, {
     required String attemptId,
+    String? creditId,
   }) async {
     UsageResetCreditFailure failure(
       UsageResetCreditFailureReason reason,
@@ -32,6 +33,7 @@ final class CodexResetCreditConsumer implements UsageResetCreditConsumer {
       outcome = await _client().consumeResetCredit(
         profile,
         idempotencyKey: attemptId,
+        creditId: creditId,
       );
     } on CodexResetCreditNotSent catch (error) {
       throw failure(UsageResetCreditFailureReason.notSent, error.message);

@@ -143,7 +143,7 @@ void main() {
     );
     expect(
       fixture.state.failureForProfile('claude')?.message,
-      'El heartbeat sólo está disponible para Codex.',
+      'Esta herramienta no admite heartbeat.',
     );
     expect(
       fixture.state.failureForProfile('offline')?.message,

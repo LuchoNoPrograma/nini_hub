@@ -18,6 +18,7 @@ import 'package:nini_hub/features/accounts/application/account_device_auth.dart'
 import 'package:nini_hub/features/accounts/application/account_management.dart';
 import 'package:nini_hub/features/accounts/domain/account.dart';
 import 'package:nini_hub/features/accounts/domain/account_device_auth.dart';
+import 'package:nini_hub/features/accounts/domain/account_failure.dart';
 import 'package:nini_hub/features/accounts/domain/account_repository.dart';
 import 'package:nini_hub/features/accounts/presentation/accounts_view.dart';
 import 'package:nini_hub/features/accounts/presentation/accounts_quota_clock.dart';
@@ -80,7 +81,13 @@ void main() {
   }
 
   for (final method in AccountAuthMethod.values) {
-    for (final outcome in ['success', 'cancel', 'failure', 'unmount']) {
+    for (final outcome in [
+      'success',
+      'cancel',
+      'failure',
+      'providerFailure',
+      'unmount',
+    ]) {
       testWidgets(
         'linked creation: $method / $outcome publishes only on success',
         (tester) async {
@@ -142,10 +149,25 @@ void main() {
           } else if (outcome == 'cancel') {
             await tester.ensureVisible(find.text('Cancelar').last);
             await tester.tap(find.text('Cancelar').last);
+          } else if (outcome == 'providerFailure') {
+            fixture.creationPorts!.completion.completeError(
+              const AccountAuthProviderFailure(
+                'Antigravity CLI no pudo completar el acceso: invalid_grant.',
+              ),
+            );
           } else {
             fixture.creationPorts!.completion.complete(outcome == 'success');
           }
           await tester.pumpAndSettle();
+          if (outcome == 'providerFailure') {
+            expect(
+              find.textContaining(
+                'No se pudo vincular la cuenta: Antigravity CLI no pudo '
+                'completar el acceso: invalid_grant.',
+              ),
+              findsOneWidget,
+            );
+          }
           expect(fixture.store.accounts.length, outcome == 'success' ? 1 : 0);
           expect(
             fixture.container.read(accountsControllerProvider).accounts.length,
@@ -417,6 +439,89 @@ void main() {
       expect(tester.takeException(), isNull);
     }
   });
+
+  testWidgets(
+    'antigravity card stays available when only Claude/GPT weekly is at 1% and blocks its 5h bar',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(520, 520));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final account = Account(
+        profile: const Profile(
+          id: 'agy-1',
+          toolKey: 'agy-cli',
+          profileName: 'igo',
+          commandName: 'agy-igo',
+          displayName: 'Igo',
+          profileHome: '/profiles/agy-cli/igo',
+          source: ProfileSource.multiCli,
+          kind: ProfileKind.full,
+          hasAuthFile: true,
+          isAvailable: true,
+          isFavorite: false,
+        ),
+        metadata: null,
+        costShares: const [],
+        currentCheck: AccountUsageCheck(
+          state: AccountUsageState.success,
+          startedAt: _now,
+          completedAt: _now,
+          planType: 'Google AI Pro',
+          accountEmail: 'igo@example.com',
+        ),
+        currentWindows: [
+          AccountQuotaWindow(
+            limitId: 'antigravity',
+            limitName: 'Gemini',
+            windowType: 'primary',
+            usedPercent: 0,
+            windowDurationMinutes: 300,
+            resetsAt: _now.add(const Duration(hours: 5)),
+          ),
+          AccountQuotaWindow(
+            limitId: 'antigravity',
+            limitName: 'Gemini',
+            windowType: 'secondary',
+            usedPercent: 20,
+            windowDurationMinutes: 10080,
+            resetsAt: _now.add(const Duration(days: 4)),
+          ),
+          AccountQuotaWindow(
+            limitId: 'antigravity-3p',
+            limitName: 'Claude y GPT',
+            windowType: 'primary',
+            usedPercent: 0,
+            windowDurationMinutes: 300,
+            resetsAt: _now.add(const Duration(hours: 5)),
+          ),
+          AccountQuotaWindow(
+            limitId: 'antigravity-3p',
+            limitName: 'Claude y GPT',
+            windowType: 'secondary',
+            usedPercent: 99.44,
+            windowDurationMinutes: 10080,
+            resetsAt: _now.add(const Duration(days: 4)),
+          ),
+        ],
+        lastSuccessfulCheck: null,
+        lastSuccessfulWindows: const [],
+        resetCredits: null,
+      );
+
+      await tester.pumpWidget(_card(account));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Disponible'), findsOneWidget);
+      expect(find.text('Cuota agotada'), findsNothing);
+      expect(find.text('Google AI Pro'), findsOneWidget);
+      expect(find.text('No detectado'), findsNothing);
+      expect(find.text('Bloqueada por límite semanal'), findsOneWidget);
+      expect(find.text('100% restante'), findsOneWidget);
+      expect(find.text('100% disponible'), findsOneWidget);
+      expect(find.text('80% disponible'), findsOneWidget);
+      expect(find.text('1% disponible'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('profile configuration label follows the reported kind', (
     tester,
@@ -1029,10 +1134,9 @@ void main() {
       );
       await tester.tap(find.text('Crear'));
       await tester.pumpAndSettle();
-      expect(
-        find.text('1. Configura   →   2. Vincula   →   3. Cuenta creada'),
-        findsOneWidget,
-      );
+      for (final step in ['Configura', 'Vincula', 'Cuenta creada']) {
+        expect(find.text(step), findsOneWidget);
+      }
       expect(find.textContaining('multi-cli'), findsNothing);
       if (scale == 1) await _capture(tester, capture, 'profile-create');
       await tester.tap(find.text('Crear y vincular'));

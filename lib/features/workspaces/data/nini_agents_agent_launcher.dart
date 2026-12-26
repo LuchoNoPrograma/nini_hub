@@ -14,11 +14,13 @@ final class NiniAgentsAgentLauncher implements AgentLauncher {
     this._database,
     this._runner, {
     required this.keepTerminalOpenAfterExit,
+    this.syncMcpBeforeDefaultLaunch,
   });
 
   final AppDatabase _database;
   final ProcessRunner _runner;
   final bool Function() keepTerminalOpenAfterExit;
+  final Future<void> Function()? syncMcpBeforeDefaultLaunch;
 
   @override
   Future<void> launch(
@@ -70,6 +72,13 @@ final class NiniAgentsAgentLauncher implements AgentLauncher {
           keepOpenAfterExit: keepOpenAfterExit,
         );
       } else {
+        if (syncMcpBeforeDefaultLaunch != null) {
+          try {
+            await syncMcpBeforeDefaultLaunch!();
+          } catch (_) {
+            // Keep principal CLI launch resilient if MCP sync is unavailable.
+          }
+        }
         await _runner.startInTerminal(
           executable: provider.executable,
           arguments: provider.launchArguments,

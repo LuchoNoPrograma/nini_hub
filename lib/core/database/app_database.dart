@@ -205,8 +205,32 @@ class AppDatabase extends _$AppDatabase {
     beforeOpen: (details) async {
       await customStatement('PRAGMA foreign_keys = ON');
       await customStatement('PRAGMA journal_mode = WAL');
+      await _ensureForeignKeyIndexes();
     },
   );
+
+  Future<void> _ensureForeignKeyIndexes() async {
+    await customStatement(
+      'CREATE INDEX IF NOT EXISTS idx_cost_shares_profile_id '
+      'ON cost_shares (profile_id)',
+    );
+    await customStatement(
+      'CREATE INDEX IF NOT EXISTS idx_usage_checks_profile_started '
+      'ON usage_checks (profile_id, started_at DESC, id DESC)',
+    );
+    await customStatement(
+      'CREATE INDEX IF NOT EXISTS idx_quota_windows_check_id '
+      'ON quota_windows (check_id)',
+    );
+    await customStatement(
+      'CREATE INDEX IF NOT EXISTS idx_daily_usage_buckets_check_id '
+      'ON daily_usage_buckets (check_id)',
+    );
+    await customStatement(
+      'CREATE INDEX IF NOT EXISTS idx_daily_usage_buckets_profile_id '
+      'ON daily_usage_buckets (profile_id)',
+    );
+  }
 
   Future<String?> setting(String key) async =>
       (await (select(

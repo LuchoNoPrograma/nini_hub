@@ -15,6 +15,24 @@ import 'package:nini_hub/features/heartbeat/domain/heartbeat_policy.dart';
 void main() {
   setUpAll(() => initializeDateFormatting('es'));
 
+  for (final (tool, model) in [
+    ('claude-cli', 'haiku'),
+    ('agy-cli', 'gemini-4-hydrogen-low'),
+  ]) {
+    testWidgets('manual heartbeat exposes $model on $tool', (tester) async {
+      await _runFlow(
+        tester,
+        tool: tool,
+        model: model,
+        result: const HeartbeatRunResult(
+          outcome: HeartbeatOutcome.verified,
+          message: 'Verificado.',
+        ),
+        expectsRefresh: true,
+      );
+    });
+  }
+
   testWidgets(
     'manual heartbeat awaits the complete operation and displays success',
     (tester) async {
@@ -79,6 +97,8 @@ Future<void> _runFlow(
   WidgetTester tester, {
   required HeartbeatRunResult result,
   required bool expectsRefresh,
+  String tool = 'codex',
+  String model = 'gpt-6-luna',
   int cycleMinutes = HeartbeatPolicy.weeklyMinutes,
   int expectedHeartbeatMinutes = HeartbeatPolicy.primaryMinutes,
   bool includePrimaryCycle = true,
@@ -92,7 +112,7 @@ Future<void> _runFlow(
       .insert(
         CliProfile(
           id: 'account',
-          toolKey: 'codex',
+          toolKey: tool,
           profileName: 'account',
           commandName: 'codex-account',
           displayName: 'Account',
@@ -179,6 +199,7 @@ Future<void> _runFlow(
   await tester.tap(find.text('Iniciar ciclo'));
   await tester.pumpAndSettle();
   expect(find.text('Iniciar ciclo de Account'), findsOneWidget);
+  expect(find.textContaining(model), findsOneWidget);
   await tester.tap(find.text('Iniciar'));
   await tester.pump();
   await started.future;

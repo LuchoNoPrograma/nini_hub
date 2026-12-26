@@ -83,29 +83,42 @@ void main() {
       );
     });
 
-    test(
-      'opens a fresh explicit target when no legacy source exists',
-      () async {
-        final supportDirectory = Directory(p.join(root.path, 'com.nini.hub'));
+    test('opens a fresh explicit target when no legacy source exists', () async {
+      final supportDirectory = Directory(p.join(root.path, 'com.nini.hub'));
 
-        final result = await _bootstrap(
-          supportDirectory,
-          DatabaseBootstrapPlatform.linux,
-        ).open();
-        addTearDown(result.database.close);
+      final result = await _bootstrap(
+        supportDirectory,
+        DatabaseBootstrapPlatform.linux,
+      ).open();
+      addTearDown(result.database.close);
 
-        expect(result.outcome, DatabaseBootstrapOutcome.fresh);
-        expect(await result.destination.exists(), isTrue);
-        final version = await result.database
-            .customSelect('PRAGMA user_version')
-            .getSingle();
-        expect(version.read<int>('user_version'), 2);
-        expect(
-          await _applicationId(result.database),
-          LegacyDatabaseMigrator.destinationApplicationId,
-        );
-      },
-    );
+      expect(result.outcome, DatabaseBootstrapOutcome.fresh);
+      expect(await result.destination.exists(), isTrue);
+      final version = await result.database
+          .customSelect('PRAGMA user_version')
+          .getSingle();
+      expect(version.read<int>('user_version'), 2);
+      expect(
+        await _applicationId(result.database),
+        LegacyDatabaseMigrator.destinationApplicationId,
+      );
+      final indexRows = await result.database
+          .customSelect(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'",
+          )
+          .get();
+      final indexNames = indexRows.map((row) => row.read<String>('name'));
+      expect(
+        indexNames,
+        containsAll([
+          'idx_cost_shares_profile_id',
+          'idx_usage_checks_profile_started',
+          'idx_quota_windows_check_id',
+          'idx_daily_usage_buckets_check_id',
+          'idx_daily_usage_buckets_profile_id',
+        ]),
+      );
+    });
 
     test('recognizes an equivalent destination on repeated startup', () async {
       final supportDirectory = Directory(p.join(root.path, 'com.nini.hub'));

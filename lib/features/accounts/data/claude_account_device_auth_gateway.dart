@@ -35,6 +35,9 @@ final class _ClaudeAccountAuthSession
   String get userCode => '';
 
   @override
+  bool get opensBrowserItself => true;
+
+  @override
   Future<void> submitAuthorizationCode(String code) => session.submitCode(code);
 
   @override

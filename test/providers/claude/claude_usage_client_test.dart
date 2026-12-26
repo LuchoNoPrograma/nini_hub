@@ -135,6 +135,45 @@ void main() {
     expect(headers.first['anthropic-beta'], 'oauth-2025-04-20');
   });
 
+  test('a one-year token shows only what Claude Code reported', () async {
+    // The stored login is expired and must not matter.
+    writeCredentials(expiresAt: DateTime.utc(2026));
+    File(p.join(home.path, '.oauth-token')).writeAsStringSync('secret-year');
+    Directory(p.join(home.path, '.runtime')).createSync();
+    var requests = 0;
+    final token = ClaudeUsageClient(
+      now: () => _now,
+      httpGet: (_, _, _) async {
+        requests++;
+        return const ClaudeHttpResponse(200, '{}');
+      },
+    );
+
+    final empty = await token.refresh(profile);
+    expect(empty.status, UsageRefreshStatus.partial);
+    expect(empty.errorCode, UsageSnapshot.longLivedTokenCode);
+    expect(empty.windows, isEmpty);
+
+    int seconds(DateTime value) => value.millisecondsSinceEpoch ~/ 1000;
+    File(
+      p.join(home.path, '.runtime', 'status-line-usage.json'),
+    ).writeAsStringSync(
+      jsonEncode({
+        'observed_at': seconds(_now) - 60,
+        'five_hour': {'used_percentage': 90, 'resets_at': seconds(_now) - 1},
+        'seven_day': {'used_percentage': 34, 'resets_at': seconds(_now) + 60},
+      }),
+    );
+    final reported = await token.refresh(profile);
+    expect(reported.status, UsageRefreshStatus.success);
+    // The five-hour window already ended: it is idle, not 90% used.
+    expect(reported.windows.first.usedPercent, 0);
+    expect(reported.windows.first.resetsAt, isNull);
+    expect(reported.windows.last.usedPercent, 34);
+    expect(reported.errorMessage, isNot(contains('secret')));
+    expect(requests, 0);
+  });
+
   test('a login Claude Code ended and cleared asks to relink', () async {
     File(p.join(home.path, 'auth', '.credentials.json')).writeAsStringSync(
       jsonEncode({
@@ -205,7 +244,7 @@ void main() {
             'renewed-token',
             _now.add(const Duration(hours: 8)),
           );
-          return true;
+          return const ClaudeSessionRenewalResult(loggedIn: true);
         },
         httpGet: (uri, sent, _) async {
           headers.add(sent);
@@ -222,14 +261,16 @@ void main() {
   );
 
   test(
-    'a renewal that leaves the token expired keeps retrying later',
+    'a renewal that leaves the token expired keeps retrying later and surfaces diagnostic',
     () async {
       writeCredentials(expiresAt: _now.subtract(const Duration(minutes: 1)));
       var calls = 0;
 
       final snapshot = await ClaudeUsageClient(
         now: () => _now,
-        renewSession: (_) async => null,
+        renewSession: (_) async => const ClaudeSessionRenewalResult(
+          diagnostic: 'código 1: Claude Code binary not found.',
+        ),
         httpGet: (_, _, _) async {
           calls++;
           return const ClaudeHttpResponse(200, '{}');
@@ -239,6 +280,127 @@ void main() {
       expect(calls, 0);
       expect(snapshot.status, UsageRefreshStatus.unavailable);
       expect(snapshot.errorCode, 'TOKEN_REFRESHABLE');
+      expect(snapshot.errorMessage, contains('Claude Code binary not found.'));
+    },
+  );
+
+  test(
+    'a runtime credential cleared without loginEnded asks to relink instead of falling back to stale auth',
+    () async {
+      writeCredentials(expiresAt: _now.subtract(const Duration(minutes: 1)));
+      var calls = 0;
+
+      final snapshot = await ClaudeUsageClient(
+        now: () => _now,
+        renewSession: (_) async {
+          final runtime = Directory(p.join(home.path, '.runtime'))
+            ..createSync(recursive: true);
+          File(p.join(runtime.path, '.credentials.json')).writeAsStringSync(
+            jsonEncode({
+              'claudeAiOauth': {
+                'accessToken': '',
+                'refreshToken': '',
+                'expiresAt': 0,
+                'scopes': ['user:inference'],
+                'subscriptionType': 'pro',
+              },
+            }),
+          );
+          return const ClaudeSessionRenewalResult(loggedIn: true);
+        },
+        httpGet: (_, _, _) async {
+          calls++;
+          return const ClaudeHttpResponse(200, '{}');
+        },
+      ).refresh(profile);
+
+      expect(calls, 0);
+      expect(snapshot.status, UsageRefreshStatus.authRequired);
+      expect(snapshot.errorCode, 'TOKEN_EXPIRED');
+    },
+  );
+
+  test(
+    'a reconciled cleared credential without loginEnded asks to relink without renewing',
+    () async {
+      File(p.join(home.path, 'auth', '.credentials.json')).writeAsStringSync(
+        jsonEncode({
+          'claudeAiOauth': {
+            'accessToken': '',
+            'refreshToken': '',
+            'expiresAt': 0,
+            'subscriptionType': 'pro',
+          },
+        }),
+      );
+      var renewals = 0;
+
+      final snapshot = await ClaudeUsageClient(
+        now: () => _now,
+        renewSession: (_) async {
+          renewals++;
+          return const ClaudeSessionRenewalResult(loggedIn: true);
+        },
+        httpGet: (_, _, _) async => const ClaudeHttpResponse(200, '{}'),
+      ).refresh(profile);
+
+      expect(renewals, 0);
+      expect(snapshot.status, UsageRefreshStatus.authRequired);
+      expect(snapshot.errorCode, 'TOKEN_EXPIRED');
+    },
+  );
+
+  test(
+    'a logged-out regular runtime credential does not fall back to stale auth',
+    () async {
+      writeCredentials(expiresAt: _now.add(const Duration(hours: 1)));
+      final runtime = Directory(p.join(home.path, '.runtime'))..createSync();
+      File(p.join(runtime.path, '.credentials.json')).writeAsStringSync('{}');
+
+      final snapshot = await client(const {}).refresh(profile);
+
+      expect(snapshot.status, UsageRefreshStatus.authRequired);
+      expect(snapshot.errorCode, 'AUTH_REQUIRED');
+    },
+  );
+
+  test(
+    'isolated profiles prefer root credentials over leftover overlay files',
+    () async {
+      writeCredentials(expiresAt: _now.subtract(const Duration(hours: 1)));
+      File(p.join(home.path, '.credentials.json')).writeAsStringSync(
+        jsonEncode({
+          'claudeAiOauth': {
+            'accessToken': 'isolated-fresh-token',
+            'refreshToken': 'refresh-isolated',
+            'expiresAt': _now
+                .add(const Duration(hours: 8))
+                .millisecondsSinceEpoch,
+            'subscriptionType': 'pro',
+          },
+        }),
+      );
+      final isolatedProfile = Profile(
+        id: profile.id,
+        toolKey: profile.toolKey,
+        profileName: profile.profileName,
+        commandName: profile.commandName,
+        displayName: profile.displayName,
+        profileHome: profile.profileHome,
+        source: profile.source,
+        kind: ProfileKind.isolated,
+        hasAuthFile: true,
+        isAvailable: true,
+        isFavorite: false,
+      );
+      final headers = <Map<String, String>>[];
+
+      final snapshot = await client({
+        '/api/oauth/usage': ClaudeHttpResponse(200, jsonEncode(_usage)),
+      }, sentHeaders: headers).refresh(isolatedProfile);
+
+      expect(snapshot.status, UsageRefreshStatus.success);
+      expect(headers.first['Authorization'], 'Bearer isolated-fresh-token');
     },
   );
 
@@ -247,7 +409,8 @@ void main() {
 
     final snapshot = await ClaudeUsageClient(
       now: () => _now,
-      renewSession: (_) async => false,
+      renewSession: (_) async =>
+          const ClaudeSessionRenewalResult(loggedIn: false),
       httpGet: (_, _, _) async => const ClaudeHttpResponse(200, '{}'),
     ).refresh(profile);
 
@@ -273,7 +436,7 @@ void main() {
         now: () => _now,
         renewSession: (_) async {
           renewals++;
-          return true;
+          return const ClaudeSessionRenewalResult(loggedIn: true);
         },
         httpGet: (_, _, _) async => const ClaudeHttpResponse(200, '{}'),
       ).refresh(profile);

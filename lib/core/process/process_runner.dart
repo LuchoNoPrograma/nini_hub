@@ -371,7 +371,21 @@ Write-Host "`nLa sesión terminó (código $sessionExitCode). La terminal seguir
         final terminal = findExecutable(candidate);
         if (terminal == null) continue;
         final terminalKind = identifyTerminal(terminal);
-        final environment = terminalKind == 'hyper'
+        if (terminalKind == 'warp-oss') {
+          await _startInWarp(
+            warp: terminal,
+            target: target,
+            arguments: arguments,
+            summary: summary,
+            profileId: profileId,
+            workingDirectory: launchDirectory,
+            commandEnvironment: environment,
+            processEnvironment: terminalEnvironment,
+            keepOpenAfterExit: keepOpenAfterExit,
+          );
+          return;
+        }
+        final processEnvironment = terminalKind == 'hyper'
             ? buildHyperTerminalEnvironment(
                 terminalEnvironment,
                 shellLauncher: await _ensureHyperShellLauncher(),
@@ -392,7 +406,7 @@ Write-Host "`nLa sesión terminó (código $sessionExitCode). La terminal seguir
           summary: summary,
           profileId: profileId,
           workingDirectory: launchDirectory,
-          environment: environment,
+          environment: processEnvironment,
           includeParentEnvironment: false,
         );
         _scheduleLinuxTerminalActivation(title);
@@ -423,6 +437,123 @@ Write-Host "`nLa sesión terminó (código $sessionExitCode). La terminal seguir
     throw StateError(
       'No se encontró una terminal compatible para abrir el comando.',
     );
+  }
+
+  /// Opens a tab in Warp, which has no command-line option to run a command: it
+  /// only accepts a link to a tab configuration stored in its data directory.
+  /// The link reaches the running window, or starts Warp when it is closed.
+  Future<void> _startInWarp({
+    required String warp,
+    required String target,
+    required List<String> arguments,
+    required String summary,
+    required String? profileId,
+    required String? workingDirectory,
+    required Map<String, String>? commandEnvironment,
+    required Map<String, String> processEnvironment,
+    required bool keepOpenAfterExit,
+  }) async {
+    final directory = Directory(warpTabConfigsDirectory(processEnvironment));
+    await directory.create(recursive: true);
+    await _deleteStaleWarpTabConfigs(directory);
+    final name = '$_warpTabConfigPrefix${_uuid.v4()}';
+    final config = File('${directory.path}/$name.toml');
+    await config.writeAsString(
+      buildWarpTabConfig(
+        target: target,
+        arguments: arguments,
+        workingDirectory: workingDirectory,
+        environment: commandEnvironment,
+        keepOpenAfterExit: keepOpenAfterExit,
+      ),
+      flush: true,
+    );
+    try {
+      await startDetached(
+        executable: warp,
+        arguments: ['warposs://tab_config/$name'],
+        summary: summary,
+        profileId: profileId,
+        workingDirectory: workingDirectory,
+        environment: processEnvironment,
+        includeParentEnvironment: false,
+      );
+    } on ProcessException {
+      await _deleteWarpTabConfig(config);
+      rethrow;
+    }
+    // Warp reads the file when it handles the link, which takes a few seconds
+    // on a cold start. Until then the entry is also listed in its "+" menu.
+    Timer(_warpTabConfigLifetime, () => _deleteWarpTabConfig(config));
+    unawaited(_activateWarpWindow());
+  }
+
+  static const _warpTabConfigPrefix = 'nini-hub-launch-';
+  static const _warpTabConfigLifetime = Duration(seconds: 45);
+
+  static String warpTabConfigsDirectory(Map<String, String> environment) {
+    final dataHome = environment['XDG_DATA_HOME'];
+    final base = dataHome != null && dataHome.startsWith('/')
+        ? dataHome
+        : '${environment['HOME']}/.local/share';
+    return '$base/warp-oss/tab_configs';
+  }
+
+  /// Leaves the tab without a title of its own, because a configured title
+  /// would replace the account and conversation Warp Nini shows in the tab.
+  static String buildWarpTabConfig({
+    required String target,
+    required List<String> arguments,
+    String? workingDirectory,
+    Map<String, String>? environment,
+    bool keepOpenAfterExit = true,
+  }) {
+    String quote(String value) =>
+        RegExp(r'^[A-Za-z0-9_@%+=:,./-]+$').hasMatch(value)
+        ? value
+        : "'${value.replaceAll("'", r"'\''")}'";
+    // JSON and TOML basic strings share the same escapes.
+    final command = [target, ...arguments].map(quote).join(' ');
+    final commands = [
+      // Exported on its own line: Warp Nini identifies the account only when
+      // the launcher is the first word of the command.
+      for (final entry in (environment ?? const <String, String>{}).entries)
+        if (!entry.key.contains('HYPER'))
+          'export ${entry.key}=${quote(entry.value)}',
+      keepOpenAfterExit ? command : '$command ; exit',
+    ];
+    return [
+      'name = "Nini Hub"',
+      '[[panes]]',
+      'id = "agent"',
+      'type = "terminal"',
+      if (workingDirectory != null)
+        'directory = ${jsonEncode(workingDirectory)}',
+      'commands = [${commands.map(jsonEncode).join(', ')}]',
+      '',
+    ].join('\n');
+  }
+
+  static Future<void> _deleteWarpTabConfig(File config) async {
+    try {
+      await config.delete();
+    } on FileSystemException {
+      // Already removed; the next launch also clears leftovers.
+    }
+  }
+
+  /// Clears files left behind when Nini Hub closed before their timer fired.
+  static Future<void> _deleteStaleWarpTabConfigs(Directory directory) async {
+    final limit = DateTime.now().subtract(_warpTabConfigLifetime);
+    await for (final entry in directory.list(followLinks: false)) {
+      if (entry is! File ||
+          !entry.uri.pathSegments.last.startsWith(_warpTabConfigPrefix)) {
+        continue;
+      }
+      if ((await entry.stat()).modified.isBefore(limit)) {
+        await _deleteWarpTabConfig(entry);
+      }
+    }
   }
 
   static TerminalLaunchCommand buildPersistentTerminalCommand({
@@ -535,6 +666,7 @@ Write-Host "`nLa sesión terminó (código $sessionExitCode). La terminal seguir
     }
     final name = resolved.replaceAll('\\', '/').split('/').last.toLowerCase();
     if (name.contains('hyper')) return 'hyper';
+    if (name == 'warp-oss') return 'warp-oss';
     if (name.contains('gnome-terminal')) return 'gnome-terminal';
     if (name == 'kgx') return 'kgx';
     if (name.contains('konsole')) return 'konsole';
@@ -671,6 +803,49 @@ exec "$target" "${arguments[@]}"
     final xdotool = findExecutable('xdotool');
     if (xdotool == null) return;
     unawaited(_activateLinuxTerminalWindow(xdotool, title));
+  }
+
+  /// Warp opens the tab in its last active window without raising it.
+  Future<void> _activateWarpWindow() async {
+    if (Platform.environment['XDG_SESSION_TYPE']?.toLowerCase() == 'wayland') {
+      return;
+    }
+    final xdotool = findExecutable('xdotool');
+    if (xdotool == null) return;
+    try {
+      for (var attempt = 0; attempt < 12; attempt++) {
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+        final search = await Process.run(xdotool, [
+          'search',
+          '--onlyvisible',
+          '--class',
+          'dev.warp.WarpOss',
+        ]);
+        final windows = LineSplitter.split(
+          search.stdout.toString(),
+        ).map(int.tryParse).nonNulls.toSet();
+        if (search.exitCode != 0 || windows.isEmpty) continue;
+        final window = await _topmostWindow(windows);
+        await Process.run(xdotool, ['windowactivate', '$window']);
+        return;
+      }
+    } on ProcessException {
+      // Focusing is best-effort; launching the terminal already succeeded.
+    }
+  }
+
+  static Future<int> _topmostWindow(Set<int> windows) async {
+    final xprop = windows.length == 1 ? null : findExecutable('xprop');
+    if (xprop == null) return windows.first;
+    final stacking = await Process.run(xprop, [
+      '-root',
+      '_NET_CLIENT_LIST_STACKING',
+    ]);
+    final ordered = RegExp(r'0x[0-9a-fA-F]+')
+        .allMatches(stacking.stdout.toString())
+        .map((match) => int.parse(match[0]!))
+        .where(windows.contains);
+    return ordered.isEmpty ? windows.first : ordered.last;
   }
 
   void _scheduleWindowsTerminalActivation(String? title) {

@@ -5,7 +5,7 @@ import 'package:nini_hub/features/usage/domain/usage.dart';
 import 'package:nini_hub/features/usage/domain/usage_failure.dart';
 import 'package:nini_hub/features/usage/domain/usage_ports.dart';
 
-/// Spends one quota reset of an account, once per user decision.
+/// Spends one quota reset of an account, once per decision.
 final class ConsumeResetCredit {
   const ConsumeResetCredit({
     required this.discovery,
@@ -21,7 +21,13 @@ final class ConsumeResetCredit {
   final String Function() newAttemptId;
   final UsageOperationGate? operationGate;
 
-  Future<ResetCreditOutcome> call(String profileId) async {
+  /// An automatic caller passes its own [attemptId] to retry one decision.
+  Future<ResetCreditOutcome> call(
+    String profileId, {
+    String? attemptId,
+    String? creditId,
+    bool automatic = false,
+  }) async {
     Profile? profile;
     for (final candidate in await discovery.discover()) {
       if (candidate.id == profileId) {
@@ -46,15 +52,19 @@ final class ConsumeResetCredit {
     }
 
     final selected = profile;
-    final attemptId = newAttemptId();
+    final attempt = attemptId ?? newAttemptId();
     Future<ResetCreditOutcome> spend() =>
-        consumer.consume(selected, attemptId: attemptId);
+        consumer.consume(selected, attemptId: attempt, creditId: creditId);
     try {
       final outcome = await (operationGate?.run(selected.id, spend) ?? spend());
-      await _record(selected, outcome: outcome);
+      await _record(selected, outcome: outcome, automatic: automatic);
       return outcome;
     } on UsageResetCreditFailure catch (failure) {
-      await _record(selected, errorMessage: failure.detail);
+      await _record(
+        selected,
+        errorMessage: failure.detail,
+        automatic: automatic,
+      );
       rethrow;
     }
   }
@@ -64,12 +74,14 @@ final class ConsumeResetCredit {
     Profile profile, {
     ResetCreditOutcome? outcome,
     String? errorMessage,
+    required bool automatic,
   }) async {
     try {
       await activity.recordResetCredit(
         profile: profile,
         outcome: outcome,
         errorMessage: errorMessage,
+        automatic: automatic,
       );
     } catch (_) {}
   }

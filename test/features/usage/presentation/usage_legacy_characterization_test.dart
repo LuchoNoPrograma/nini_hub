@@ -246,7 +246,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Estadísticas de uso'), findsOneWidget);
-      expect(find.text('Tokens en Agosto 2026'), findsOneWidget);
+      expect(find.text('Agosto 2026'), findsOneWidget);
       expect(find.text('Ari Personal'), findsOneWidget);
       expect(find.byType(Dialog), findsNothing);
 
@@ -559,6 +559,9 @@ final class _RecordingAccountRepository implements AccountRepository {
 
 final class _UnusedProfileRepository implements ProfileRepository {
   const _UnusedProfileRepository();
+
+  @override
+  Future<List<Profile>> listAll() async => const [];
 
   @override
   Future<Profile?> findById(String profileId) async => null;

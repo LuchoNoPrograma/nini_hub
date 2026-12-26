@@ -381,6 +381,83 @@ void main() {
       expect(shares.single.id, 'old');
     },
   );
+
+  test(
+    'groups quota windows by limitId with 5h before weekly when loaded from SQLite',
+    () async {
+      final now = DateTime.utc(2026, 12, 9, 20);
+      await database.batch((batch) {
+        batch.insert(
+          database.cliProfiles,
+          _profile(
+            id: 'agy-luis',
+            toolKey: 'agy-cli',
+            displayName: 'Luis',
+            source: 'multicli',
+            now: now,
+          ),
+        );
+        batch.insert(
+          database.usageChecks,
+          _check(
+            id: 'check-1',
+            profileId: 'agy-luis',
+            status: 'success',
+            startedAt: now,
+          ),
+        );
+      });
+      await database.batch((batch) {
+        batch.insertAll(database.quotaWindows, [
+          _window(
+            id: 'w-3p-weekly',
+            checkId: 'check-1',
+            limitId: 'antigravity-3p',
+            type: 'secondary',
+            used: 0,
+            duration: 10080,
+          ),
+          _window(
+            id: 'w-gemini-weekly',
+            checkId: 'check-1',
+            limitId: 'antigravity',
+            type: 'secondary',
+            used: 99.44,
+            duration: 10080,
+          ),
+          _window(
+            id: 'w-3p-5h',
+            checkId: 'check-1',
+            limitId: 'antigravity-3p',
+            type: 'primary',
+            used: 0,
+            duration: 300,
+          ),
+          _window(
+            id: 'w-gemini-5h',
+            checkId: 'check-1',
+            limitId: 'antigravity',
+            type: 'primary',
+            used: 0,
+            duration: 300,
+          ),
+        ]);
+      });
+
+      final account = await repository.findById('agy-luis');
+      expect(
+        account?.currentWindows.map(
+          (w) => '${w.limitId}:${w.windowDurationMinutes}',
+        ),
+        [
+          'antigravity:300',
+          'antigravity:10080',
+          'antigravity-3p:300',
+          'antigravity-3p:10080',
+        ],
+      );
+    },
+  );
 }
 
 final class _SelectCounter extends QueryInterceptor {

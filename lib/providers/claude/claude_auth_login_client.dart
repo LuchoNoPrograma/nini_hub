@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:nini_hub/core/process/process_runner.dart';
 import 'package:nini_hub/features/profiles/domain/profile.dart';
 import 'package:nini_hub/features/profiles/domain/profile_provider.dart';
+import 'package:nini_hub/providers/claude/claude_usage_client.dart';
 import 'package:path/path.dart' as p;
 
 final class ClaudeAuthLoginFailure implements Exception {
@@ -57,10 +58,11 @@ typedef ClaudeProcessStarter =
 typedef ClaudeProcessTreeTerminator = Future<void> Function(int pid);
 
 final class ClaudeProcessOutput {
-  const ClaudeProcessOutput(this.exitCode, this.stdout);
+  const ClaudeProcessOutput(this.exitCode, this.stdout, [this.stderr = '']);
 
   final int exitCode;
   final String stdout;
+  final String stderr;
 }
 
 typedef ClaudeProcessRunner =
@@ -149,27 +151,112 @@ class ClaudeAuthLoginClient {
     );
   }
 
-  /// Runs `claude auth status` in the profile so Claude Code renews an expired
-  /// access token itself, under its own credential lock. The renewed token
-  /// lands in the profile runtime, where the usage reader looks first.
-  ///
-  /// Returns whether Claude Code still reports a login, or null when the
-  /// check could not run.
-  Future<bool?> renewSession(Profile profile) async {
-    if (!Directory(profile.profileHome).existsSync()) return null;
+  /// Runs `claude doctor` in the profile so Claude Code renews an expired
+  /// access token itself, under its own credential lock. Unlike
+  /// `claude auth status --json` (which serves warm `.claude.json` profile
+  /// caches without refreshing expired OAuth tokens), `claude doctor` performs
+  /// a non-interactive check with zero inference quota and writes the renewed
+  /// or cleared credential into the profile runtime.
+  Future<ClaudeSessionRenewalResult> renewSession(Profile profile) async {
+    if (!Directory(profile.profileHome).existsSync()) {
+      return const ClaudeSessionRenewalResult(
+        diagnostic: 'La carpeta del perfil no existe.',
+      );
+    }
+    final runner = processRunner ?? _runClaudeProcess;
     try {
-      final result = await (processRunner ?? _runClaudeProcess)(
+      final doctor = await runner(_processLaunch(profile, const ['doctor']));
+      if (doctor.exitCode == 0) {
+        return const ClaudeSessionRenewalResult(loggedIn: true);
+      }
+      final status = await runner(
         _processLaunch(profile, const ['auth', 'status', '--json']),
       );
-      final loggedIn = parseAuthStatus(result.stdout)?['loggedIn'];
-      return loggedIn is bool ? loggedIn : null;
-    } on ClaudeAuthLoginFailure {
-      return null;
-    } on ProcessException {
-      return null;
+      final loggedIn = parseAuthStatus(status.stdout)?['loggedIn'];
+      if (loggedIn == false) {
+        return const ClaudeSessionRenewalResult(loggedIn: false);
+      }
+      return ClaudeSessionRenewalResult(
+        loggedIn: loggedIn is bool ? loggedIn : null,
+        diagnostic: _renewalDiagnostic(doctor, profile.profileHome),
+      );
+    } on ClaudeAuthLoginFailure catch (error) {
+      return ClaudeSessionRenewalResult(
+        diagnostic: _sanitizeDiagnostic(error.message, profile.profileHome),
+      );
+    } on ProcessException catch (error) {
+      return ClaudeSessionRenewalResult(
+        diagnostic: _sanitizeDiagnostic(
+          'No se pudo ejecutar $niniAgentsExecutable: ${error.message}',
+          profile.profileHome,
+        ),
+      );
     } on TimeoutException {
-      return null;
+      return const ClaudeSessionRenewalResult(
+        diagnostic:
+            'Tiempo de espera agotado al renovar la sesión con Claude Code.',
+      );
     }
+  }
+
+  /// Ensures `$HOME/.local/bin` is present on `PATH` for POSIX subprocesses so
+  /// `nini-agents` can resolve `claude` even when launched without it.
+  static Map<String, String> buildProcessEnvironment(
+    Map<String, String> overrides, {
+    required bool isWindows,
+    Map<String, String>? baseEnvironment,
+  }) {
+    if (isWindows) return overrides;
+    final base = baseEnvironment ?? Platform.environment;
+    final home = base['HOME'];
+    if (home == null || home.isEmpty) return overrides;
+    final localBin = p.posix.join(home, '.local', 'bin');
+    final currentPath = overrides['PATH'] ?? base['PATH'] ?? '';
+    final segments = currentPath
+        .split(':')
+        .where((entry) => entry.isNotEmpty)
+        .toList();
+    if (segments.contains(localBin)) return overrides;
+    return {
+      ...overrides,
+      'PATH': [localBin, ...segments].join(':'),
+    };
+  }
+
+  static String _renewalDiagnostic(
+    ClaudeProcessOutput result,
+    String profileHome,
+  ) {
+    final raw = result.stderr.trim().isNotEmpty
+        ? result.stderr
+        : result.stdout.trim();
+    final sanitized = _sanitizeDiagnostic(raw, profileHome);
+    if (sanitized.isNotEmpty) {
+      return result.exitCode == 0
+          ? sanitized
+          : 'código ${result.exitCode}: $sanitized';
+    }
+    return result.exitCode == 0
+        ? 'claude doctor no devolvió un resultado válido.'
+        : 'claude doctor terminó con código ${result.exitCode}.';
+  }
+
+  static String _sanitizeDiagnostic(String value, String profileHome) {
+    var clean = ProcessRunner.sanitizeOutput(value)
+        .replaceAll(RegExp(r'\x1b\][^\x07\x1b]*(\x07|\x1b\\)'), '')
+        .replaceAll(RegExp(r'\x1b\[[0-9;?]*[A-Za-z]'), '')
+        .replaceAll(RegExp(r'https://\S+'), '[enlace]');
+    if (profileHome.isNotEmpty) {
+      clean = clean.replaceAll(profileHome, '[perfil]');
+    }
+    final home =
+        Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'];
+    if (home != null && home.isNotEmpty) {
+      clean = clean.replaceAll(home, '~');
+    }
+    clean = clean.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (clean.length <= 240) return clean;
+    return '${clean.substring(0, 240)}…';
   }
 
   /// Reads the JSON object printed by `claude auth status --json`, ignoring
@@ -388,7 +475,10 @@ Future<ClaudeProcessHandle> _startClaudeProcess(
     ProcessRunner.resolveExecutable(launch.executable),
     launch.arguments,
     workingDirectory: launch.workingDirectory,
-    environment: launch.environment,
+    environment: ClaudeAuthLoginClient.buildProcessEnvironment(
+      launch.environment,
+      isWindows: Platform.isWindows,
+    ),
     includeParentEnvironment: true,
     runInShell: false,
   ),
@@ -401,11 +491,18 @@ Future<ClaudeProcessOutput> _runClaudeProcess(
     ProcessRunner.resolveExecutable(launch.executable),
     launch.arguments,
     workingDirectory: launch.workingDirectory,
-    environment: launch.environment,
+    environment: ClaudeAuthLoginClient.buildProcessEnvironment(
+      launch.environment,
+      isWindows: Platform.isWindows,
+    ),
     includeParentEnvironment: true,
     runInShell: false,
   ).timeout(const Duration(seconds: 30));
-  return ClaudeProcessOutput(result.exitCode, '${result.stdout}');
+  return ClaudeProcessOutput(
+    result.exitCode,
+    '${result.stdout}',
+    '${result.stderr}',
+  );
 }
 
 Future<void> _terminateWindowsProcessTree(int pid) async {

@@ -538,6 +538,9 @@ final class _MemoryProfileRepository implements ProfileRepository {
   final List<String> saved = [];
 
   @override
+  Future<List<Profile>> listAll() async => const [];
+
+  @override
   Future<Profile?> findById(String profileId) async => null;
 
   @override

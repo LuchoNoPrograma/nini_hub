@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:nini_hub/features/profiles/application/profile_management.dart';
 import 'package:nini_hub/features/profiles/domain/profile.dart';
 import 'package:nini_hub/features/profiles/domain/profile_failure.dart';
@@ -6,6 +9,7 @@ import 'package:nini_hub/features/profiles/domain/profile_provider.dart';
 import 'package:nini_hub/features/profiles/presentation/controllers/profiles_controller.dart';
 import 'package:nini_hub/features/profiles/presentation/profile_provider_icon.dart';
 import 'package:nini_hub/features/profiles/presentation/state/profiles_state.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 typedef ProfilesStateReader = ProfilesState Function();
 
@@ -13,10 +17,15 @@ Future<Profile?> showCreateProfileDialog(
   BuildContext context, {
   required Future<Profile?> Function(CreateProfileCommand) create,
   required String? Function() readError,
+  String? Function()? readActionUrl,
 }) => showDialog<Profile>(
   context: context,
   barrierDismissible: false,
-  builder: (_) => _CreateProfileDialog(create: create, readError: readError),
+  builder: (_) => _CreateProfileDialog(
+    create: create,
+    readError: readError,
+    readActionUrl: readActionUrl,
+  ),
 );
 
 Future<Profile?> showRenameProfileDialog(
@@ -102,9 +111,14 @@ Future<bool> showDeleteProfileDialog(
 }
 
 class _CreateProfileDialog extends StatefulWidget {
-  const _CreateProfileDialog({required this.create, required this.readError});
+  const _CreateProfileDialog({
+    required this.create,
+    required this.readError,
+    this.readActionUrl,
+  });
   final Future<Profile?> Function(CreateProfileCommand) create;
   final String? Function() readError;
+  final String? Function()? readActionUrl;
   @override
   State<_CreateProfileDialog> createState() => _CreateProfileDialogState();
 }
@@ -113,10 +127,12 @@ class _CreateProfileDialogState extends State<_CreateProfileDialog> {
   final formKey = GlobalKey<FormState>();
   final name = TextEditingController();
   final displayName = TextEditingController();
+  bool customDisplayName = false;
   String toolKey = 'codex';
   ProfileSetupMode setupMode = ProfileSetupMode.shared;
   bool saving = false;
   String? error;
+  String? errorActionUrl;
 
   @override
   void dispose() {
@@ -125,12 +141,43 @@ class _CreateProfileDialogState extends State<_CreateProfileDialog> {
     super.dispose();
   }
 
+  Future<void> _copyActionUrl(String url) async {
+    var message = 'Enlace de verificación copiado.';
+    try {
+      await Clipboard.setData(ClipboardData(text: url));
+    } catch (_) {
+      message = 'No se pudo copiar. Selecciona el texto y vuelve a intentarlo.';
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _openActionUrl(String url) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.scheme != 'https') return;
+    try {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'No se pudo abrir el navegador. Copia el enlace y ábrelo manualmente.',
+          ),
+        ),
+      );
+    }
+  }
+
   Future<void> submit() async {
     if (saving) return;
     if (!formKey.currentState!.validate()) return;
     setState(() {
       saving = true;
       error = null;
+      errorActionUrl = null;
     });
     final created = await widget.create(
       CreateProfileCommand(
@@ -149,6 +196,7 @@ class _CreateProfileDialogState extends State<_CreateProfileDialog> {
     setState(() {
       saving = false;
       error = widget.readError();
+      errorActionUrl = _validHttpsUrl(widget.readActionUrl?.call());
     });
   }
 
@@ -168,73 +216,81 @@ class _CreateProfileDialogState extends State<_CreateProfileDialog> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                const _CreateSteps(),
+                const SizedBox(height: 22),
                 Text(
-                  '1. Configura   →   2. Vincula   →   3. Cuenta creada',
-                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                    color: Theme.of(context).colorScheme.primary,
-                  ),
+                  'Herramienta',
+                  style: Theme.of(context).textTheme.labelLarge,
                 ),
                 const SizedBox(height: 8),
-                const Text(
-                  'Cada perfil mantiene su propia cuenta y su historial en Nini Hub.',
+                Row(
+                  children: [
+                    for (final (index, item)
+                        in supportedProfileProviders
+                            .where((item) => item.supportsDeviceAuth)
+                            .indexed) ...[
+                      if (index > 0) const SizedBox(width: 10),
+                      Expanded(
+                        child: _ToolCard(
+                          key: ValueKey('create-tool-${item.toolKey}'),
+                          provider: item,
+                          selected: item.toolKey == toolKey,
+                          onTap: saving
+                              ? null
+                              : () => setState(() {
+                                  toolKey = item.toolKey;
+                                  error = null;
+                                  errorActionUrl = null;
+                                }),
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
                 const SizedBox(height: 18),
-                DropdownButtonFormField<String>(
-                  initialValue: toolKey,
-                  decoration: const InputDecoration(
-                    labelText: 'Herramienta',
-                    helperText:
-                        'El alta con vinculación está disponible para Codex y Claude Code.',
-                  ),
-                  items: supportedProfileProviders
-                      .where((item) => item.supportsDeviceAuth)
-                      .map(
-                        (item) => DropdownMenuItem(
-                          value: item.toolKey,
-                          child: Row(
-                            children: [
-                              ProfileProviderIcon(
-                                toolKey: item.toolKey,
-                                size: 22,
-                              ),
-                              const SizedBox(width: 9),
-                              Text('${item.displayName} · ${item.productName}'),
-                            ],
-                          ),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: TextFormField(
+                        controller: name,
+                        enabled: !saving,
+                        textInputAction: TextInputAction.next,
+                        autofocus: true,
+                        onChanged: (value) {
+                          if (customDisplayName) return;
+                          final id = value.trim();
+                          displayName.text = id.isEmpty
+                              ? ''
+                              : id[0].toUpperCase() + id.substring(1);
+                        },
+                        decoration: InputDecoration(
+                          labelText: 'Identificador del perfil *',
+                          hintText: 'trabajo',
+                          prefixText: provider.commandPrefix,
+                          helperText:
+                              'Será su comando. Letras, números, guion o guion bajo.',
                         ),
-                      )
-                      .toList(),
-                  onChanged: saving
-                      ? null
-                      : (value) => setState(() => toolKey = value ?? toolKey),
-                ),
-                const SizedBox(height: 16),
-                TextFormField(
-                  controller: name,
-                  enabled: !saving,
-                  textInputAction: TextInputAction.next,
-                  autofocus: true,
-                  onChanged: (_) => setState(() {}),
-                  decoration: InputDecoration(
-                    labelText: 'Identificador del perfil *',
-                    hintText: 'trabajo',
-                    prefixText: provider.commandPrefix,
-                    helperText:
-                        'Único para esta herramienta. Usa letras, números, guion o guion bajo.',
-                  ),
-                  validator: _validateProfileName,
-                ),
-                const SizedBox(height: 14),
-                TextFormField(
-                  controller: displayName,
-                  enabled: !saving,
-                  textInputAction: TextInputAction.next,
-                  decoration: const InputDecoration(
-                    labelText: 'Nombre en Nini Hub (opcional)',
-                    hintText: 'Cuenta de trabajo',
-                    helperText:
-                        'El nombre que verás en la tarjeta. Puedes cambiarlo después.',
-                  ),
+                        validator: _validateProfileName,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: TextFormField(
+                        controller: displayName,
+                        enabled: !saving,
+                        onChanged: (value) =>
+                            customDisplayName = value.trim().isNotEmpty,
+                        textInputAction: TextInputAction.done,
+                        onFieldSubmitted: (_) => submit(),
+                        decoration: const InputDecoration(
+                          labelText: 'Nombre en Nini Hub (opcional)',
+                          hintText: 'Cuenta de trabajo',
+                          helperText: 'Puedes cambiarlo después.',
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
                 const SizedBox(height: 18),
                 Text(
@@ -257,7 +313,7 @@ class _CreateProfileDialogState extends State<_CreateProfileDialog> {
                         visualDensity: VisualDensity.compact,
                         title: Text('Usar mis ajustes habituales'),
                         subtitle: Text(
-                          'Usa las reglas, skills y configuración principal. La cuenta y el historial quedan separados.',
+                          'Comparte reglas y skills. La cuenta y el historial quedan separados.',
                         ),
                       ),
                       RadioListTile<ProfileSetupMode>(
@@ -266,7 +322,7 @@ class _CreateProfileDialogState extends State<_CreateProfileDialog> {
                         visualDensity: VisualDensity.compact,
                         title: Text('Empezar con ajustes nuevos'),
                         subtitle: Text(
-                          'Crea un perfil independiente, sin historial ni ajustes anteriores.',
+                          'Perfil independiente, sin nada de lo anterior.',
                         ),
                       ),
                     ],
@@ -316,8 +372,10 @@ class _CreateProfileDialogState extends State<_CreateProfileDialog> {
                               !provider.supportsDeviceAuth
                                   ? 'La vinculación automática todavía no está disponible para ${provider.productName}. Después de crear el perfil, ábrelo y completa el acceso desde ${provider.productName}.'
                                   : provider.supportsAuthMethodChoice
-                                  ? 'Elige navegador o código de dispositivo. La cuenta se guardará solo al confirmar el acceso; si cancelas o falla, descartaremos el perfil provisional.'
-                                  : 'Se abrirá la página oficial de ${provider.productName} en tu navegador. La cuenta se guardará solo al confirmar el acceso; si cancelas o falla, descartaremos el perfil provisional.',
+                                  ? 'Elige navegador o código de dispositivo. La cuenta se guardará solo al confirmar el acceso.'
+                                  : provider.toolKey == 'agy-cli'
+                                  ? 'Abre el enlace oficial en el navegador que prefieras y pega el código de vuelta. La cuenta se guardará solo al confirmar el acceso.'
+                                  : 'Se abrirá la página oficial de ${provider.productName} en tu navegador. La cuenta se guardará solo al confirmar el acceso.',
                               style: Theme.of(context).textTheme.bodySmall
                                   ?.copyWith(
                                     color: Theme.of(
@@ -332,12 +390,16 @@ class _CreateProfileDialogState extends State<_CreateProfileDialog> {
                   ),
                 ),
                 if (error != null) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    error!,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.error,
-                    ),
+                  const SizedBox(height: 12),
+                  _CreateErrorCard(
+                    message: error!,
+                    actionUrl: errorActionUrl,
+                    onCopyUrl: errorActionUrl == null
+                        ? null
+                        : () => unawaited(_copyActionUrl(errorActionUrl!)),
+                    onOpenUrl: errorActionUrl == null
+                        ? null
+                        : () => unawaited(_openActionUrl(errorActionUrl!)),
                   ),
                 ],
               ],
@@ -365,6 +427,119 @@ class _CreateProfileDialogState extends State<_CreateProfileDialog> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// Where the user is in the process: this dialog covers only the first step.
+class _CreateSteps extends StatelessWidget {
+  const _CreateSteps();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Row(
+      children: [
+        for (final (index, label) in const [
+          'Configura',
+          'Vincula',
+          'Cuenta creada',
+        ].indexed) ...[
+          if (index > 0)
+            Expanded(
+              child: Container(
+                height: 1,
+                margin: const EdgeInsets.symmetric(horizontal: 10),
+                color: colors.outline,
+              ),
+            ),
+          CircleAvatar(
+            radius: 11,
+            backgroundColor: index == 0
+                ? colors.primary
+                : colors.surfaceContainerHighest,
+            child: Text(
+              '${index + 1}',
+              textScaler: TextScaler.noScaling,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: index == 0 ? colors.onPrimary : colors.onSurfaceVariant,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+          const SizedBox(width: 7),
+          Text(
+            label,
+            style: theme.textTheme.labelMedium?.copyWith(
+              color: index == 0 ? colors.onSurface : colors.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _ToolCard extends StatelessWidget {
+  const _ToolCard({
+    required this.provider,
+    required this.selected,
+    required this.onTap,
+    super.key,
+  });
+
+  final ProfileProvider provider;
+  final bool selected;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Semantics(
+      button: true,
+      selected: selected,
+      child: Material(
+        color: selected
+            ? colors.primary.withValues(alpha: .1)
+            : colors.surfaceContainerLow,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(8),
+          side: BorderSide(
+            color: selected ? colors.primary : colors.outline,
+            width: selected ? 1.5 : 1,
+          ),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 14),
+            child: Column(
+              children: [
+                ProfileProviderIcon(toolKey: provider.toolKey, size: 30),
+                const SizedBox(height: 9),
+                Text(
+                  provider.displayName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelLarge,
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  provider.productName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -500,5 +675,120 @@ String? _validateProfileName(String? value) {
     return null;
   } on InvalidProfileNameFailure {
     return 'Usa entre 1 y 48 caracteres: letras, números, guion o guion bajo.';
+  }
+}
+
+String? _validHttpsUrl(String? raw) {
+  final value = raw?.trim();
+  if (value == null || value.isEmpty) return null;
+  final uri = Uri.tryParse(value);
+  return uri != null && uri.scheme == 'https' ? value : null;
+}
+
+class _CreateErrorCard extends StatelessWidget {
+  const _CreateErrorCard({
+    required this.message,
+    this.actionUrl,
+    this.onCopyUrl,
+    this.onOpenUrl,
+  });
+
+  final String message;
+  final String? actionUrl;
+  final VoidCallback? onCopyUrl;
+  final VoidCallback? onOpenUrl;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainer,
+        border: Border.all(
+          color: theme.colorScheme.error.withValues(alpha: .55),
+        ),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(
+                Icons.error_outline,
+                size: 18,
+                color: theme.colorScheme.error,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  message,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.error,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (actionUrl != null) ...[
+            const SizedBox(height: 10),
+            Text('Enlace de verificación', style: theme.textTheme.labelMedium),
+            const SizedBox(height: 6),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.fromLTRB(10, 6, 4, 6),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surface,
+                border: Border.all(color: theme.colorScheme.outlineVariant),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 68),
+                      child: SingleChildScrollView(
+                        primary: false,
+                        child: SelectableText(
+                          actionUrl!,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontFamily: 'monospace',
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Copiar enlace de verificación',
+                    onPressed: onCopyUrl,
+                    icon: const Icon(Icons.copy, size: 18),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.icon(
+                  onPressed: onCopyUrl,
+                  icon: const Icon(Icons.copy, size: 17),
+                  label: const Text('Copiar enlace'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: onOpenUrl,
+                  icon: const Icon(Icons.open_in_new, size: 17),
+                  label: const Text('Abrir navegador'),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
   }
 }

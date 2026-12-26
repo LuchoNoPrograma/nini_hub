@@ -131,6 +131,13 @@ concretas. No trasladar reglas o queries hacia ese archivo.
   `DartUsageAutoRefreshScheduler` durante startup, independiente de la pagina
   visible y del interruptor de Heartbeat. Su comprobacion local cada 30 segundos
   recupera vencimientos atrasados; no consulta la red si no hay trabajo debido.
+- `SpendExpiringResetCredits` (Application de Usage) gasta un reset de Codex 15
+  minutos antes de que venza si `AppPreferences.spendExpiringResets` esta activo
+  (`AppSettings.spend_expiring_resets`). Dentro del gate relee la cuenta, exige
+  consumo, canjea el `creditId` que vence y vuelve a leer; los reintentos cada 2
+  minutos reutilizan el intento. `expiringResetCreditSchedulerProvider` lo
+  ejecuta con su propio timer; requiere Hub abierto. Regla pura en
+  `ExpiringResetCreditPolicy`.
 - `UsageOperationGate` / `SerialUsageOperationGate` serializan operaciones por
   perfil y comparten el limite global de concurrencia entre Usage y Heartbeat.
   Las dos muestras posteriores al heartbeat siguen siendo lecturas distintas;

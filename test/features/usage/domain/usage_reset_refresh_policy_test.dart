@@ -30,23 +30,31 @@ void main() {
   });
 
   test(
-    'weekly exhaustion suppresses expired short windows of its limit only',
+    'weekly exhaustion (0% or 1% remaining) suppresses expired short windows of its limit only',
     () {
-      final weekly = window(10080, now.add(const Duration(days: 2)), used: 100);
-      expect(
-        UsageResetRefreshPolicy.nextAt([
-          window(300, now.subtract(const Duration(hours: 4))),
-          weekly,
-        ], observedAt: now),
-        now.add(const Duration(days: 2, minutes: 1)),
-      );
-      expect(
-        UsageResetRefreshPolicy.nextAt([
-          window(300, now, limit: 'independent'),
-          weekly,
-        ], observedAt: now),
-        now.add(const Duration(minutes: 1)),
-      );
+      for (final used in [100.0, 99.44, 99.0]) {
+        final weekly = window(
+          10080,
+          now.add(const Duration(days: 2)),
+          used: used,
+        );
+        expect(
+          UsageResetRefreshPolicy.nextAt([
+            window(300, now.subtract(const Duration(hours: 4))),
+            weekly,
+          ], observedAt: now),
+          now.add(const Duration(days: 2, minutes: 1)),
+          reason: 'used=$used',
+        );
+        expect(
+          UsageResetRefreshPolicy.nextAt([
+            window(300, now, limit: 'independent'),
+            weekly,
+          ], observedAt: now),
+          now.add(const Duration(minutes: 1)),
+          reason: 'used=$used',
+        );
+      }
     },
   );
 

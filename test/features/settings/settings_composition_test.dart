@@ -5,6 +5,7 @@ import 'package:nini_hub/app/providers.dart';
 import 'package:nini_hub/core/database/app_database.dart';
 import 'package:nini_hub/features/profiles/data/profile_discovery_service.dart';
 import 'package:nini_hub/features/settings/domain/app_preferences.dart';
+import 'package:nini_hub/features/settings/domain/mcp_sync_gateway.dart';
 
 void main() {
   test(
@@ -16,10 +17,12 @@ void main() {
       await database.saveSetting('concurrency', '5');
       await database.saveSetting('profiles_root_path', '/original/profiles');
       final discovery = _RecordingProfileDiscovery(database);
+      final mcpSync = _RecordingMcpSyncGateway();
       final container = ProviderContainer(
         overrides: [
           databaseProvider.overrideWithValue(database),
           profileDiscoveryProvider.overrideWithValue(discovery),
+          mcpSyncGatewayProvider.overrideWithValue(mcpSync),
         ],
       );
       addTearDown(container.dispose);
@@ -61,6 +64,7 @@ void main() {
 
       expect(saved, isTrue);
       expect(discovery.rootsSeen, ['/original/profiles', '/new/profiles']);
+      expect(mcpSync.syncedRoots, ['/new/profiles']);
       expect(
         container.read(activityControllerProvider),
         same(activityBeforeSave),
@@ -95,10 +99,12 @@ void main() {
       addTearDown(database.close);
       await database.saveSetting('profiles_root_path', '/original/profiles');
       final discovery = _RecordingProfileDiscovery(database);
+      final mcpSync = _RecordingMcpSyncGateway();
       final container = ProviderContainer(
         overrides: [
           databaseProvider.overrideWithValue(database),
           profileDiscoveryProvider.overrideWithValue(discovery),
+          mcpSyncGatewayProvider.overrideWithValue(mcpSync),
         ],
       );
       addTearDown(container.dispose);
@@ -187,5 +193,18 @@ final class _RecordingProfileDiscovery extends ProfileDiscoveryService {
     final failure = this.failure;
     if (failure != null) throw failure;
     return database.select(database.cliProfiles).get();
+  }
+}
+
+final class _RecordingMcpSyncGateway implements McpSyncGateway {
+  final List<String?> syncedRoots = [];
+
+  @override
+  Future<void> sync({
+    String? profilesRoot,
+    bool globalOnly = false,
+    bool recordActivity = false,
+  }) async {
+    syncedRoots.add(profilesRoot);
   }
 }

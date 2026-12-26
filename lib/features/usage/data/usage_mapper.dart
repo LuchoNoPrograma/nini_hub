@@ -35,6 +35,7 @@ abstract final class UsageMapper {
     ),
     resetCredits: result.resetCredits,
     nextCreditExpiry: result.nextCreditExpiry?.toUtc(),
+    nextCreditId: result.nextCreditId,
   );
 
   static String statusToStorage(UsageRefreshStatus status) => switch (status) {

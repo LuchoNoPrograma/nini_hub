@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nini_hub/core/database/app_database.dart';
@@ -40,6 +42,8 @@ void main() {
         'codex/primary',
         '--',
         'exec',
+        '--model',
+        'gpt-6-luna',
         '--ephemeral',
         '--ignore-user-config',
         '--ignore-rules',
@@ -69,6 +73,388 @@ void main() {
     },
   );
 
+  test(
+    'uses a restricted claude-cli invocation with haiku and no fallback',
+    () async {
+      final database = AppDatabase(NativeDatabase.memory());
+      addTearDown(database.close);
+      final runner = _RecordingProcessRunner(database);
+      final command = ProcessHeartbeatCommandGateway(runner);
+      final profile = _profile(
+        toolKey: 'claude-cli',
+        profileHome: '/profiles/claude-cli/primary',
+      );
+      final result = await command.execute(profile: profile, prompt: 'ping');
+      expect(result.succeeded, isTrue);
+      final call = runner.calls.single;
+      expect(call.executable, 'nini-agents');
+      expect(call.arguments.take(5), [
+        'exec',
+        'claude-cli/primary',
+        '--',
+        '--model',
+        'haiku',
+      ]);
+      expect(call.arguments.sublist(call.arguments.length - 2), ['-p', 'ping']);
+      expect(call.arguments, isNot(contains('bypassPermissions')));
+      expect(call.arguments, isNot(contains('--dangerously-skip-permissions')));
+      expect(
+        call.arguments,
+        containsAllInOrder(['--strict-mcp-config', '--tools', '']),
+      );
+      runner.result = _processResult(stdout: 'Unavailable');
+      expect(
+        (await command.execute(profile: profile, prompt: 'ping')).succeeded,
+        isFalse,
+      );
+      expect(runner.calls, hasLength(2));
+    },
+  );
+
+  test('a one-year token heartbeat saves the limits of its answer', () async {
+    final database = AppDatabase(NativeDatabase.memory());
+    addTearDown(database.close);
+    final root = Directory.systemTemp.createTempSync('nini-hub-heartbeat-');
+    addTearDown(() => root.deleteSync(recursive: true));
+    final home = p.join(root.path, 'claude-cli', 'primary');
+    Directory(p.join(home, '.runtime')).createSync(recursive: true);
+    File(p.join(home, '.oauth-token')).writeAsStringSync('secret-year');
+    final runner = _RecordingProcessRunner(database)
+      ..result = _processResult(
+        stdout:
+            '{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":'
+            '{"five_hour":{"utilization":0.07,"resetsAt":1798073400},'
+            '"seven_day":{"utilization":0.34,"resetsAt":1798138800}}}}\n'
+            '{"type":"result","is_error":false,"result":"OK"}\n',
+      );
+    final result = await ProcessHeartbeatCommandGateway(runner).execute(
+      profile: _profile(toolKey: 'claude-cli', profileHome: home),
+      prompt: 'ping',
+    );
+    expect(result.succeeded, isTrue);
+    expect(
+      runner.calls.single.arguments,
+      containsAllInOrder(['--output-format', 'stream-json', '-p', 'ping']),
+    );
+    final saved = File(
+      p.join(home, '.runtime', 'status-line-usage.json'),
+    ).readAsStringSync();
+    expect(saved, contains('"used_percentage":7'));
+    expect(saved, contains('"resets_at":1798138800'));
+  });
+
+  test(
+    'uses restricted agy-cli JSON invocation and cleans up its conversation',
+    () async {
+      final database = AppDatabase(NativeDatabase.memory());
+      addTearDown(database.close);
+      final runner = _RecordingProcessRunner(database)
+        ..queuedResults.addAll([
+          _processResult(
+            stdout:
+                '{"conversation_id":"055a398f-db14-4c5f-abbb-1bf03f8120a7",'
+                '"status":"SUCCESS","response":"OK\\n"}',
+          ),
+          _processResult(stdout: 'Deleted 1 conversation(s).'),
+        ]);
+      final command = ProcessHeartbeatCommandGateway(
+        runner,
+        temporaryDirectory: () => '/safe/temp',
+      );
+      final profile = _profile(
+        toolKey: 'agy-cli',
+        profileHome: '/profiles/agy-cli/primary',
+      );
+
+      final result = await command.execute(profile: profile, prompt: 'ping');
+      expect(result.succeeded, isTrue);
+      expect(runner.calls, hasLength(2));
+
+      final heartbeatCall = runner.calls[0];
+      expect(heartbeatCall.executable, 'nini-agents');
+      expect(heartbeatCall.arguments.take(6), [
+        'exec',
+        'agy-cli/primary',
+        '--',
+        '--no-server',
+        '--model',
+        'gemini-4-hydrogen-low',
+      ]);
+      expect(
+        heartbeatCall.arguments,
+        containsAllInOrder(['--output-format', 'json']),
+      );
+      expect(
+        heartbeatCall.arguments.sublist(heartbeatCall.arguments.length - 2),
+        ['-p', 'ping'],
+      );
+      expect(heartbeatCall.arguments, isNot(contains('bypassPermissions')));
+      expect(
+        heartbeatCall.arguments,
+        isNot(contains('--dangerously-skip-permissions')),
+      );
+      expect(heartbeatCall.arguments.join(' '), contains('mcp(*)'));
+      expect(heartbeatCall.recordActivity, isTrue);
+
+      final cleanupCall = runner.calls[1];
+      expect(cleanupCall.executable, 'nini-agents');
+      expect(cleanupCall.arguments, [
+        'exec',
+        'agy-cli/primary',
+        '--',
+        'conversations',
+        'clean',
+        '--yes',
+        '055a398f-db14-4c5f-abbb-1bf03f8120a7',
+      ]);
+      expect(cleanupCall.workingDirectory, '/safe/temp');
+      expect(cleanupCall.timeout, const Duration(seconds: 15));
+      expect(cleanupCall.recordActivity, isFalse);
+    },
+  );
+
+  test(
+    'cleans up agy-cli conversation on failed response and ignores cleanup errors',
+    () async {
+      final database = AppDatabase(NativeDatabase.memory());
+      addTearDown(database.close);
+      final runner = _RecordingProcessRunner(database)
+        ..queuedResults.addAll([
+          _processResult(
+            stdout:
+                '{"conversation_id":"6034ef41-ec7a-4d31-b366-c8df42fdb233",'
+                '"status":"ERROR","error":"access_token=secret-value"}',
+          ),
+          _processResult(stdout: ''),
+          _processResult(
+            stdout:
+                '{"conversation_id":"6034ef41-ec7a-4d31-b366-c8df42fdb233",'
+                '"status":"SUCCESS","response":"OK"}',
+          ),
+        ])
+        ..queuedErrors.addAll([
+          null,
+          null,
+          null,
+          StateError('clean failed'),
+          StateError('clean failed'),
+        ]);
+      final command = ProcessHeartbeatCommandGateway(
+        runner,
+        agyCleanupRetryDelay: Duration.zero,
+      );
+      final profile = _profile(
+        toolKey: 'agy-cli',
+        profileHome: '/profiles/agy-cli/primary',
+      );
+
+      final failed = await command.execute(profile: profile, prompt: 'ping');
+      expect(failed.succeeded, isFalse);
+      expect(failed.failureMessage, 'access_token= [REDACTADO]');
+      expect(runner.calls, hasLength(2));
+      expect(
+        runner.calls[1].arguments.last,
+        '6034ef41-ec7a-4d31-b366-c8df42fdb233',
+      );
+      expect(await database.select(database.commandLogs).get(), isEmpty);
+
+      final succeededDespiteCleanupError = await command.execute(
+        profile: profile,
+        prompt: 'ping',
+      );
+      expect(succeededDespiteCleanupError.succeeded, isTrue);
+      expect(runner.calls, hasLength(5));
+      expect(
+        runner.calls[3].arguments.last,
+        '6034ef41-ec7a-4d31-b366-c8df42fdb233',
+      );
+      expect(
+        runner.calls[4].arguments.last,
+        '6034ef41-ec7a-4d31-b366-c8df42fdb233',
+      );
+      final logs = await database.select(database.commandLogs).get();
+      expect(logs, hasLength(1));
+      expect(logs.single.status, 'error');
+      expect(logs.single.command, 'agy conversations clean --yes');
+      expect(logs.single.output, contains('clean failed'));
+    },
+  );
+
+  test(
+    'uses and removes an isolated temporary directory for agy-cli by default',
+    () async {
+      final database = AppDatabase(NativeDatabase.memory());
+      addTearDown(database.close);
+      final runner = _RecordingProcessRunner(database)
+        ..queuedResults.addAll([
+          _processResult(
+            stdout:
+                '{"conversation_id":"11111111-2222-3333-4444-555555555555",'
+                '"status":"SUCCESS","response":"OK"}',
+          ),
+          _processResult(stdout: 'Deleted 1 conversation(s).'),
+        ]);
+      final command = ProcessHeartbeatCommandGateway(
+        runner,
+        agyCleanupRetryDelay: Duration.zero,
+      );
+      final profile = _profile(
+        toolKey: 'agy-cli',
+        profileHome: '/profiles/agy-cli/primary',
+      );
+
+      final result = await command.execute(profile: profile, prompt: 'ping');
+      expect(result.succeeded, isTrue);
+      final workingDirectory = runner.calls[0].workingDirectory!;
+      expect(workingDirectory, isNot(Directory.systemTemp.path));
+      expect(runner.calls[1].workingDirectory, workingDirectory);
+      expect(Directory(workingDirectory).existsSync(), isFalse);
+    },
+  );
+
+  test(
+    'retries agy-cli cleanup when skipped or failed and logs persistent failure',
+    () async {
+      final database = AppDatabase(NativeDatabase.memory());
+      addTearDown(database.close);
+      final runner = _RecordingProcessRunner(database)
+        ..queuedResults.addAll([
+          _processResult(
+            stdout:
+                '{"conversation_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",'
+                '"status":"SUCCESS","response":"OK"}',
+          ),
+          _processResult(stdout: 'Skipped 1 active conversation(s).'),
+          _processResult(stdout: 'Deleted 1 conversation(s).'),
+          _processResult(
+            stdout:
+                '{"conversation_id":"bbbbbbbb-cccc-dddd-eeee-ffffffffffff",'
+                '"status":"SUCCESS","response":"OK"}',
+          ),
+          _processResult(exitCode: 1, stderr: 'api_key=super-secret'),
+          _processResult(exitCode: 1, stderr: 'api_key=super-secret'),
+        ]);
+      final command = ProcessHeartbeatCommandGateway(
+        runner,
+        temporaryDirectory: () => '/safe/temp',
+        agyCleanupRetryDelay: Duration.zero,
+      );
+      final profile = _profile(
+        toolKey: 'agy-cli',
+        profileHome: '/profiles/agy-cli/primary',
+      );
+
+      final recovered = await command.execute(profile: profile, prompt: 'ping');
+      expect(recovered.succeeded, isTrue);
+      expect(runner.calls, hasLength(3));
+      expect(await database.select(database.commandLogs).get(), isEmpty);
+
+      final persistentFailure = await command.execute(
+        profile: profile,
+        prompt: 'ping',
+      );
+      expect(persistentFailure.succeeded, isTrue);
+      expect(runner.calls, hasLength(6));
+      final logs = await database.select(database.commandLogs).get();
+      expect(logs, hasLength(1));
+      expect(logs.single.status, 'error');
+      expect(logs.single.output, contains('código 1'));
+      expect(logs.single.output, contains('api_key= [REDACTADO]'));
+      expect(logs.single.output, isNot(contains('super-secret')));
+    },
+  );
+
+  test('parses noisy agy-cli stdout and cleans up its conversation', () async {
+    final database = AppDatabase(NativeDatabase.memory());
+    addTearDown(database.close);
+    final runner = _RecordingProcessRunner(database)
+      ..queuedResults.addAll([
+        _processResult(
+          stdout:
+              'log: {"noise":true}\n'
+              '{"conversation_id":"cccccccc-dddd-eeee-ffff-000000000000",'
+              '"status":"SUCCESS","response":"OK"}\n',
+        ),
+        _processResult(stdout: 'Deleted 1 conversation(s).'),
+      ]);
+    final command = ProcessHeartbeatCommandGateway(
+      runner,
+      temporaryDirectory: () => '/safe/temp',
+      agyCleanupRetryDelay: Duration.zero,
+    );
+    final profile = _profile(
+      toolKey: 'agy-cli',
+      profileHome: '/profiles/agy-cli/primary',
+    );
+
+    final result = await command.execute(profile: profile, prompt: 'ping');
+    expect(result.succeeded, isTrue);
+    expect(runner.calls, hasLength(2));
+    expect(
+      runner.calls[1].arguments.last,
+      'cccccccc-dddd-eeee-ffff-000000000000',
+    );
+    expect(await database.select(database.commandLogs).get(), isEmpty);
+  });
+
+  test(
+    'logs agy-cli cleanup failure on timeout without conversation_id',
+    () async {
+      final database = AppDatabase(NativeDatabase.memory());
+      addTearDown(database.close);
+      final runner = _RecordingProcessRunner(database)
+        ..result = SafeProcessResult(
+          exitCode: 124,
+          stdout: '',
+          stderr: '',
+          startedAt: DateTime.utc(2026, 8, 23, 10),
+          completedAt: DateTime.utc(2026, 8, 23, 10, 1, 30),
+          timedOut: true,
+        );
+      final command = ProcessHeartbeatCommandGateway(
+        runner,
+        temporaryDirectory: () => '/safe/temp',
+        agyCleanupRetryDelay: Duration.zero,
+      );
+      final profile = _profile(
+        toolKey: 'agy-cli',
+        profileHome: '/profiles/agy-cli/primary',
+      );
+
+      final result = await command.execute(profile: profile, prompt: 'ping');
+      expect(result.succeeded, isFalse);
+      expect(result.failureMessage, contains('excedió el tiempo de espera'));
+      expect(runner.calls, hasLength(1));
+      final logs = await database.select(database.commandLogs).get();
+      expect(logs, hasLength(1));
+      expect(logs.single.status, 'error');
+      expect(logs.single.output, contains('conversation_id'));
+    },
+  );
+
+  test('skips agy-cli cleanup when conversation_id is invalid', () async {
+    final database = AppDatabase(NativeDatabase.memory());
+    addTearDown(database.close);
+    final runner = _RecordingProcessRunner(database)
+      ..result = _processResult(
+        stdout:
+            '{"conversation_id":"--older-than 1s","status":"SUCCESS","response":"OK"}',
+      );
+    final command = ProcessHeartbeatCommandGateway(runner);
+    final profile = _profile(
+      toolKey: 'agy-cli',
+      profileHome: '/profiles/agy-cli/primary',
+    );
+
+    final result = await command.execute(profile: profile, prompt: 'ping');
+    expect(result.succeeded, isTrue);
+    expect(runner.calls, hasLength(1));
+    final logs = await database.select(database.commandLogs).get();
+    expect(logs, hasLength(1));
+    expect(logs.single.status, 'error');
+    expect(logs.single.output, contains('conversation_id'));
+  });
+
   test('principal command stays on native Codex with CODEX_HOME', () async {
     final database = AppDatabase(NativeDatabase.memory());
     addTearDown(database.close);
@@ -88,6 +474,7 @@ void main() {
     final call = runner.calls.single;
     expect(call.executable, 'codex');
     expect(call.arguments.first, 'exec');
+    expect(call.arguments, containsAllInOrder(['--model', 'gpt-6-luna']));
     expect(call.environment, {
       'CODEX_HOME': p.normalize(p.absolute(profile.profileHome)),
       'NO_COLOR': '1',
@@ -209,6 +596,8 @@ final class _RecordingProcessRunner extends ProcessRunner {
   _RecordingProcessRunner(super.database);
 
   final List<_ProcessCall> calls = [];
+  final List<SafeProcessResult> queuedResults = [];
+  final List<Object?> queuedErrors = [];
   SafeProcessResult result = _processResult();
   Object? error;
 
@@ -237,8 +626,12 @@ final class _RecordingProcessRunner extends ProcessRunner {
         recordActivity: recordActivity,
       ),
     );
-    final currentError = error;
+    final queuedError = queuedErrors.isNotEmpty
+        ? queuedErrors.removeAt(0)
+        : null;
+    final currentError = queuedError ?? error;
     if (currentError != null) throw currentError;
+    if (queuedResults.isNotEmpty) return queuedResults.removeAt(0);
     return result;
   }
 }
@@ -293,11 +686,12 @@ SafeProcessResult _processResult({
 );
 
 Profile _profile({
+  String toolKey = 'codex',
   ProfileSource source = ProfileSource.multiCli,
   String profileHome = '/profiles/codex/primary',
 }) => Profile(
   id: 'primary',
-  toolKey: 'codex',
+  toolKey: toolKey,
   profileName: 'primary',
   displayName: 'Primary',
   profileHome: profileHome,

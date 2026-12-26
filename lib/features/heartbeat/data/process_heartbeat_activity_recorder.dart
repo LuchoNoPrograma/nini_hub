@@ -26,6 +26,10 @@ final class ProcessHeartbeatActivityRecorder
         ? '$message Reintento con backoff.'
         : message,
     profileId: profile.id,
-    command: 'codex app-server account/rateLimits/read',
+    command: switch (profile.toolKey) {
+      'claude-cli' => 'GET api.anthropic.com/api/oauth/usage',
+      'agy-cli' => 'agy -p /usage --output-format json',
+      _ => 'codex app-server account/rateLimits/read',
+    },
   );
 }

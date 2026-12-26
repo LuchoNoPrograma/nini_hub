@@ -54,6 +54,8 @@ void main() {
       '--',
       '-c',
       'tui.terminal_title=[]',
+      '--ask-for-approval',
+      'never',
     ]);
     expect(runner.summary, 'Abrir Team');
     expect(runner.profileId, profile.id);
@@ -89,7 +91,12 @@ void main() {
     ).launch(principal, workingDirectory: workspaceDirectory.path);
 
     expect(runner.executable, 'codex');
-    expect(runner.arguments, ['-c', 'tui.terminal_title=[]']);
+    expect(runner.arguments, [
+      '-c',
+      'tui.terminal_title=[]',
+      '--ask-for-approval',
+      'never',
+    ]);
     expect(runner.summary, 'Abrir Codex principal');
     expect(runner.environment, isNull);
     expect(runner.keepOpenAfterExit, isFalse);
@@ -144,6 +151,110 @@ void main() {
 
     expect((await _storedProfile(database, profile.id)).lastLaunchedAt, isNull);
   });
+
+  test(
+    'launches Claude Code and Antigravity profiles with bypass-permissions flags',
+    () async {
+      final claudeProfile = AgentProfile(
+        id: 'claude-luis-id',
+        toolKey: 'claude-cli',
+        profileName: 'luis',
+        displayName: 'Luis Claude',
+        profileHome: '${root.path}/profiles/claude-cli/luis',
+        profileSource: 'multicli',
+        hasAuthFile: true,
+        isAvailable: true,
+      );
+      final agyProfile = AgentProfile(
+        id: 'agy-luis-id',
+        toolKey: 'agy-cli',
+        profileName: 'luis',
+        displayName: 'Luis AGY',
+        profileHome: '${root.path}/profiles/agy-cli/luis',
+        profileSource: 'multicli',
+        hasAuthFile: true,
+        isAvailable: true,
+      );
+      await _insertProfile(database, claudeProfile);
+      await _insertProfile(database, agyProfile);
+
+      final runner = _RecordingProcessRunner(database);
+      final launcher = NiniAgentsAgentLauncher(
+        database,
+        runner,
+        keepTerminalOpenAfterExit: () => false,
+      );
+
+      await launcher.launch(
+        claudeProfile,
+        workingDirectory: workspaceDirectory.path,
+      );
+      expect(runner.executable, 'nini-agents');
+      expect(runner.arguments, [
+        'launch',
+        'claude-cli/luis',
+        '--',
+        '--permission-mode',
+        'bypassPermissions',
+      ]);
+
+      await launcher.launch(
+        agyProfile,
+        workingDirectory: workspaceDirectory.path,
+      );
+      expect(runner.executable, 'nini-agents');
+      expect(runner.arguments, [
+        'launch',
+        'agy-cli/luis',
+        '--',
+        '--dangerously-skip-permissions',
+      ]);
+    },
+  );
+
+  test(
+    'syncs global MCP before launching default profile and stays resilient on failure',
+    () async {
+      final principal = AgentProfile(
+        id: 'principal-sync-id',
+        toolKey: 'codex',
+        profileName: 'principal',
+        displayName: 'Codex principal',
+        profileHome: '${root.path}/.codex',
+        profileSource: 'default',
+        hasAuthFile: true,
+        isAvailable: true,
+      );
+      await _insertProfile(database, principal);
+      final runner = _RecordingProcessRunner(database);
+      var syncCalls = 0;
+
+      await NiniAgentsAgentLauncher(
+        database,
+        runner,
+        keepTerminalOpenAfterExit: () => false,
+        syncMcpBeforeDefaultLaunch: () async {
+          syncCalls++;
+          throw StateError('sync unavailable');
+        },
+      ).launch(principal, workingDirectory: workspaceDirectory.path);
+
+      expect(syncCalls, 1);
+      expect(runner.executable, 'codex');
+
+      // Managed profiles sync inside `nini-agents launch`, not via default hook.
+      await NiniAgentsAgentLauncher(
+        database,
+        runner,
+        keepTerminalOpenAfterExit: () => false,
+        syncMcpBeforeDefaultLaunch: () async {
+          syncCalls++;
+        },
+      ).launch(profile, workingDirectory: workspaceDirectory.path);
+
+      expect(syncCalls, 1);
+    },
+  );
 }
 
 Future<void> _insertProfile(AppDatabase database, AgentProfile profile) async {

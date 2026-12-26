@@ -3,6 +3,7 @@ import 'package:nini_hub/features/heartbeat/domain/heartbeat_failure.dart';
 import 'package:nini_hub/features/heartbeat/domain/heartbeat_policy.dart';
 import 'package:nini_hub/features/heartbeat/domain/heartbeat_ports.dart';
 import 'package:nini_hub/features/profiles/domain/profile.dart';
+import 'package:nini_hub/features/profiles/domain/profile_provider.dart';
 import 'package:nini_hub/features/profiles/domain/profile_ports.dart';
 import 'package:nini_hub/features/usage/domain/usage.dart';
 import 'package:nini_hub/features/usage/domain/usage_ports.dart';
@@ -48,7 +49,7 @@ final class ExecuteHeartbeat {
       state: HeartbeatState(
         observation: before,
         status: HeartbeatStatus.running,
-        message: 'Codex está procesando el heartbeat.',
+        message: 'Se está procesando el heartbeat.',
         lastAttemptAt: now,
         lastSuccessAt: previousState.lastSuccessAt,
         verifiedResetAt: previousState.verifiedResetAt,
@@ -74,7 +75,7 @@ final class ExecuteHeartbeat {
     }
     if (!commandResult.succeeded) {
       final message = commandResult.failureMessage.trim().isEmpty
-          ? 'Codex no pudo completar el heartbeat.'
+          ? 'No se pudo completar el heartbeat.'
           : commandResult.failureMessage;
       return _recordCommandFailure(
         profile: profile,
@@ -99,7 +100,7 @@ final class ExecuteHeartbeat {
       final message =
           refreshed == UsageRefreshStatus.success ||
               refreshed == UsageRefreshStatus.partial
-          ? 'Heartbeat completado y datos consultados. OpenAI aún no confirma el reinicio del ciclo de ${_cycleDurationLabel(expectedWindowMinutes)}.'
+          ? 'Heartbeat completado y datos consultados. El proveedor aún no confirma el reinicio del ciclo de ${_cycleDurationLabel(expectedWindowMinutes)}.'
           : 'Heartbeat completado, pero falló la actualización de datos. Se reintentará automáticamente.';
       await repository.save(
         profileId: profile.id,
@@ -287,8 +288,12 @@ final class ObserveHeartbeatUsage {
   Future<HeartbeatRunResult> call({
     required Profile profile,
     required UsageSnapshot snapshot,
+    bool fromUsageRefresh = false,
   }) async {
-    if (!scheduler.enabled || profile.toolKey != 'codex') {
+    final provider = profileProviderOrNull(profile.toolKey);
+    if (!scheduler.enabled ||
+        provider == null ||
+        provider.heartbeatModel == null) {
       return const HeartbeatRunResult(
         outcome: HeartbeatOutcome.skipped,
         message: 'El inicio automático de ventanas está desactivado.',
@@ -300,28 +305,56 @@ final class ObserveHeartbeatUsage {
         message: 'Ya hay un heartbeat en curso para esta cuenta.',
       );
     }
-    scheduler.cancel(profile.id);
     try {
+      final quotaRefreshOnly =
+          fromUsageRefresh && provider.usageRefreshInterval != null;
+      final readFailed =
+          snapshot.status != UsageRefreshStatus.success &&
+          snapshot.status != UsageRefreshStatus.partial;
+      if (quotaRefreshOnly && readFailed) {
+        return const HeartbeatRunResult(
+          outcome: HeartbeatOutcome.skipped,
+          message: 'Cuota no disponible.',
+        );
+      }
       final stored = await repository.load(profile.id);
-      if (snapshot.status != UsageRefreshStatus.success &&
-          snapshot.status != UsageRefreshStatus.partial) {
-        return recordProbeFailure(
+      if (quotaRefreshOnly &&
+          stored.observation != null &&
+          !stored.observation!.observedAt.isBefore(snapshot.completedAt)) {
+        return const HeartbeatRunResult(
+          outcome: HeartbeatOutcome.skipped,
+          message: 'Lectura de cuota ya procesada.',
+        );
+      }
+      if (!quotaRefreshOnly && profile.toolKey == 'codex') {
+        scheduler.cancel(profile.id);
+      }
+      if (readFailed) {
+        return await recordProbeFailure(
           profile: profile,
-          message:
-              snapshot.errorMessage ?? 'No se pudo leer la cuota de Codex.',
+          message: snapshot.errorMessage ?? 'No se pudo leer la cuota.',
           previousState: stored,
         );
       }
-      final current = policy.observationFrom(snapshot);
+      final current = policy.observationFrom(
+        snapshot,
+        expectedLimitId: profile.toolKey == 'codex'
+            ? null
+            : provider.primaryLimitId,
+      );
       if (current == null) {
-        scheduler.cancel(profile.id);
+        if (quotaRefreshOnly) {
+          return const HeartbeatRunResult(
+            outcome: HeartbeatOutcome.skipped,
+            message: 'Sin cuota principal.',
+          );
+        }
         await repository.save(
           profileId: profile.id,
           state: HeartbeatState(
             observation: stored.observation,
             status: HeartbeatStatus.unsupported,
-            message:
-                'La lectura actual no contiene un ciclo compatible de Codex.',
+            message: 'La lectura actual no contiene un ciclo compatible.',
             lastAttemptAt: stored.lastAttemptAt,
             lastSuccessAt: stored.lastSuccessAt,
             verifiedResetAt: stored.verifiedResetAt,
@@ -354,9 +387,21 @@ final class ObserveHeartbeatUsage {
         current: current,
         previous: previous,
         quotaGuard: policy.longQuotaGuardFrom(snapshot, target: current),
+        quotaRefreshOnly: quotaRefreshOnly,
         now: clock.nowUtc(),
       );
-      return switch (decision) {
+      if (!scheduler.enabled ||
+          (quotaRefreshOnly && !scheduler.isRetained(profile.id))) {
+        return const HeartbeatRunResult(
+          outcome: HeartbeatOutcome.skipped,
+          message: 'Seguimiento desactivado.',
+        );
+      }
+      if (quotaRefreshOnly && decision is SkipHeartbeatDecision) {
+        await repository.save(profileId: profile.id, state: decision.state);
+        return decision.result;
+      }
+      return await switch (decision) {
         SkipHeartbeatDecision() => _applySkip(profile, decision),
         ExecuteHeartbeatDecision() => execute(
           profile: profile,
@@ -442,12 +487,14 @@ final class ObserveHeartbeatUsage {
 final class RunHeartbeat {
   const RunHeartbeat({
     required this.discovery,
+    required this.observe,
     required this.repository,
     required this.scheduler,
     required this.execute,
   });
 
   final ProfileDiscovery discovery;
+  final ObserveHeartbeatUsage observe;
   final HeartbeatStateRepository repository;
   final HeartbeatScheduler scheduler;
   final ExecuteHeartbeat execute;
@@ -464,6 +511,13 @@ final class RunHeartbeat {
     }
     final profile = _findProfile(await discovery.discover(), profileId);
     _validateManualProfile(profile);
+    if (profile.toolKey != 'codex') {
+      final snapshot = await execute.probe.probe(profile);
+      final result = await observe(profile: profile, snapshot: snapshot);
+      return result.latestUsageSnapshot == null
+          ? result.withLatestUsageSnapshot(snapshot)
+          : result;
+    }
     if (!scheduler.acquire(profile.id)) {
       return const HeartbeatRunResult(
         outcome: HeartbeatOutcome.skipped,
@@ -484,7 +538,7 @@ final class RunHeartbeat {
                   60
           ? storedObservation
           : null;
-      return execute(
+      return await execute(
         profile: profile,
         before: before,
         expectedWindowMinutes: selectedMinutes,
@@ -630,7 +684,7 @@ Profile _findProfile(List<Profile> profiles, String profileId) {
 }
 
 void _validateManualProfile(Profile profile) {
-  if (profile.toolKey != 'codex') {
+  if (profileProviderOrNull(profile.toolKey)?.heartbeatModel == null) {
     throw HeartbeatUnsupportedProviderFailure(
       profileId: profile.id,
       toolKey: profile.toolKey,

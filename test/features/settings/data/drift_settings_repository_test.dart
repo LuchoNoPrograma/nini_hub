@@ -54,6 +54,7 @@ void main() {
       preferences.keepTerminalOpenAfterExit,
       AppPreferences.defaults.keepTerminalOpenAfterExit,
     );
+    expect(preferences.spendExpiringResets, isTrue);
     expect(preferences.profilesRoot, AppPreferences.defaults.profilesRoot);
   });
 
@@ -130,11 +131,14 @@ void main() {
       compactCards: true,
       weeklyKeepAliveEnabled: false,
       keepTerminalOpenAfterExit: false,
+      spendExpiringResets: false,
       profilesRoot: '/new/profiles',
     );
 
     await repository.save(preferences);
 
+    expect(await database.setting('spend_expiring_resets'), 'false');
+    expect((await repository.load()).spendExpiringResets, isFalse);
     expect(await database.setting('theme'), 'light');
     expect(await database.setting('accent'), 'amber');
     expect(await database.setting('font_scale'), '1.2');
@@ -147,7 +151,7 @@ void main() {
     expect(await database.setting('profiles_root_path'), '/new/profiles');
 
     final rows = await database.select(database.appSettings).get();
-    expect(rows, hasLength(11));
+    expect(rows, hasLength(12));
     final now = DateTime.now();
     expect(
       rows.every(

@@ -122,6 +122,7 @@ class CodexRefreshResult {
     this.dailyUsage = const [],
     this.resetCredits = 0,
     this.nextCreditExpiry,
+    this.nextCreditId,
   });
 
   final UsageCheckState state;
@@ -137,6 +138,7 @@ class CodexRefreshResult {
   final List<DailyUsageSnapshot> dailyUsage;
   final int resetCredits;
   final DateTime? nextCreditExpiry;
+  final String? nextCreditId;
 
   int get durationMs => completedAt.difference(startedAt).inMilliseconds;
 }

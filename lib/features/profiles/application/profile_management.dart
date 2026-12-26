@@ -244,7 +244,7 @@ final class DeleteProfile {
     await lifecycle.delete(profile);
 
     try {
-      return ProfileSnapshot(await discovery.discover());
+      return ProfileSnapshot(await repository.listAll());
     } catch (error) {
       if (error is ProfileMutationAppliedFailure) rethrow;
       throw ProfileMutationAppliedFailure(

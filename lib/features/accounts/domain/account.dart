@@ -35,6 +35,10 @@ enum AccountUsageIssue {
   credentialExpired,
   credentialInvalidated,
   partialMetadata,
+
+  /// The profile runs on a one-year token; not a failure. Its quota is what
+  /// Claude Code last reported.
+  longLivedToken,
 }
 
 final class AccountMetadata {
@@ -215,6 +219,10 @@ final class AccountQuotaWindow {
   double? get remainingPercent => usedPercent == null || !usedPercent!.isFinite
       ? null
       : (100 - usedPercent!).clamp(0, 100).toDouble();
+
+  /// A quota displayed as 0% or 1% remaining is operationally exhausted.
+  bool get isExhausted =>
+      remainingPercent != null && remainingPercent!.round() <= 1;
 }
 
 final class AccountResetCredits {
@@ -267,6 +275,7 @@ final class Account {
     final code = check.errorCode?.toUpperCase();
     final message = check.errorMessage?.toLowerCase() ?? '';
     if (code == 'TOKEN_REFRESHABLE') return AccountUsageIssue.sessionPaused;
+    if (code == 'LONG_LIVED_TOKEN') return AccountUsageIssue.longLivedToken;
     if (code == 'TOKEN_INVALIDATED' ||
         message.contains('token_invalidated') ||
         message.contains('token has been invalidated')) {
@@ -341,7 +350,9 @@ final class Account {
   }
 
   /// Current account-wide quota. Unknown or historical quota cannot establish
-  /// availability; an exhausted window still proves that the account is blocked.
+  /// availability; an exhausted governing group still proves that the account
+  /// is blocked, while providers without a primary limit keep the account
+  /// available as long as at least one independent pool has usable quota.
   /// This never changes the observed balance or reset of any individual window.
   double? get operationalAvailablePercent {
     if (isDeactivated ||
@@ -351,13 +362,16 @@ final class Account {
       return null;
     }
     if (hasExhaustedQuota) return 0;
-    double? lowest;
-    for (final window in currentWindows) {
-      final remaining = window.remainingPercent;
-      if (remaining == null) return null;
-      if (lowest == null || remaining < lowest) lowest = remaining;
+    double? bestAvailable;
+    for (final group in _operationalQuotaGroups) {
+      if (_isGroupExhausted(group)) continue;
+      final groupAvailable = _groupAvailablePercent(group);
+      if (groupAvailable == null) continue;
+      if (bestAvailable == null || groupAvailable > bestAvailable) {
+        bestAvailable = groupAvailable;
+      }
     }
-    return lowest;
+    return bestAvailable;
   }
 
   String get observedPlan =>
@@ -375,8 +389,75 @@ final class Account {
       _firstNonEmpty([observedEmail, metadata?.accountEmail]);
 
   DateTime? get nextResetAt {
+    final primaryWindows = _primaryLimitWindows(visibleWindows);
+    final governing = primaryWindows.isNotEmpty
+        ? primaryWindows
+        : visibleWindows;
+    return _earliestResetAt(governing);
+  }
+
+  /// Quotas from a previous successful query are informative, not evidence
+  /// that the account can currently be used.
+  bool get hasCurrentQuota => currentIsUsable && currentWindows.isNotEmpty;
+
+  bool get hasExhaustedQuota {
+    if (!hasCurrentQuota) return false;
+    final groups = _operationalQuotaGroups;
+    return groups.isNotEmpty && groups.every(_isGroupExhausted);
+  }
+
+  /// True when at least one quota window is exhausted while another pool keeps
+  /// the account available.
+  bool get hasPartiallyExhaustedQuota =>
+      hasCurrentQuota &&
+      !hasExhaustedQuota &&
+      currentWindows.any((window) => window.isExhausted);
+
+  bool get hasWeeklyLimitReached =>
+      hasExhaustedQuota &&
+      _operationalQuotaGroups.any(
+        (group) => group.any(
+          (window) =>
+              window.windowDurationMinutes == 10080 && window.isExhausted,
+        ),
+      );
+
+  List<List<AccountQuotaWindow>> get _operationalQuotaGroups {
+    if (currentWindows.isEmpty) return const [];
+    final primaryLimit = _primaryLimitId;
+    if (primaryLimit != null) {
+      final primaryWindows = _primaryLimitWindows(currentWindows);
+      return [primaryWindows.isNotEmpty ? primaryWindows : currentWindows];
+    }
+    final byLimit = <String, List<AccountQuotaWindow>>{};
+    for (final window in currentWindows) {
+      final key = window.limitId.trim().toLowerCase();
+      byLimit.putIfAbsent(key, () => []).add(window);
+    }
+    return byLimit.values.toList(growable: false);
+  }
+
+  String? get _primaryLimitId {
+    final primaryLimit = profileProviderOrNull(
+      profile.toolKey,
+    )?.primaryLimitId?.trim().toLowerCase();
+    return primaryLimit == null || primaryLimit.isEmpty ? null : primaryLimit;
+  }
+
+  List<AccountQuotaWindow> _primaryLimitWindows(
+    List<AccountQuotaWindow> windows,
+  ) {
+    final primaryLimit = _primaryLimitId;
+    if (primaryLimit == null) return windows;
+    return [
+      for (final window in windows)
+        if (window.limitId.trim().toLowerCase() == primaryLimit) window,
+    ];
+  }
+
+  static DateTime? _earliestResetAt(Iterable<AccountQuotaWindow> windows) {
     DateTime? next;
-    for (final window in visibleWindows) {
+    for (final window in windows) {
       final reset = window.resetsAt;
       if (reset != null && (next == null || reset.isBefore(next))) {
         next = reset;
@@ -385,32 +466,29 @@ final class Account {
     return next;
   }
 
-  /// Quotas from a previous successful query are informative, not evidence
-  /// that the account can currently be used.
-  bool get hasCurrentQuota => currentIsUsable && currentWindows.isNotEmpty;
+  static bool _isGroupExhausted(List<AccountQuotaWindow> group) =>
+      group.any((window) => window.isExhausted);
 
-  bool get hasExhaustedQuota =>
-      hasCurrentQuota &&
-      currentWindows.any((window) => window.remainingPercent == 0);
-
-  bool get hasWeeklyLimitReached =>
-      hasCurrentQuota &&
-      currentWindows.any(
-        (window) =>
-            window.windowDurationMinutes == 10080 &&
-            window.remainingPercent == 0,
-      );
+  static double? _groupAvailablePercent(List<AccountQuotaWindow> group) {
+    double? lowest;
+    for (final window in group) {
+      final remaining = window.remainingPercent;
+      if (remaining == null) return null;
+      if (lowest == null || remaining < lowest) lowest = remaining;
+    }
+    return lowest;
+  }
 
   /// Only windows in the same provider limit constrain one another.
   /// An unnamed limit is not enough evidence to associate two windows.
   AccountQuotaWindow? blockingWindowFor(AccountQuotaWindow window) {
     if (!hasCurrentQuota) return null;
     final limit = window.limitId.trim().toLowerCase();
-    if (limit.isEmpty || window.remainingPercent == 0) return null;
+    if (limit.isEmpty || window.isExhausted) return null;
     AccountQuotaWindow? blocking;
     for (final candidate in visibleWindows) {
       if (candidate.limitId.trim().toLowerCase() != limit ||
-          candidate.remainingPercent != 0 ||
+          !candidate.isExhausted ||
           identical(candidate, window)) {
         continue;
       }

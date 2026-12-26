@@ -13,6 +13,196 @@ import 'package:nini_hub/features/usage/domain/usage.dart';
 void main() {
   final now = DateTime.utc(2026, 8, 22, 12);
 
+  for (final (tool, limit) in [
+    ('codex', 'codex'),
+    ('claude-cli', 'claude'),
+    ('agy-cli', 'antigravity'),
+  ]) {
+    UsageSnapshot usage(
+      DateTime at, {
+      double used = 0,
+      DateTime? reset,
+      double weekly = 0,
+    }) => UsageSnapshot(
+      status: UsageRefreshStatus.success,
+      startedAt: at,
+      completedAt: at,
+      rateLimitsReadSucceeded: true,
+      windows: [
+        UsageQuotaWindow(
+          limitId: '$limit-3p',
+          windowType: 'primary',
+          windowDurationMinutes: 300,
+          usedPercent: 100,
+        ),
+        UsageQuotaWindow(
+          limitId: limit,
+          windowType: 'primary',
+          windowDurationMinutes: 300,
+          usedPercent: used,
+          resetsAt: reset,
+        ),
+        UsageQuotaWindow(
+          limitId: limit,
+          windowType: 'secondary',
+          windowDurationMinutes: 10080,
+          usedPercent: weekly,
+        ),
+      ],
+    );
+
+    test(
+      '$tool polls do not run prompts until a reset, then verify the new cycle once',
+      () async {
+        final profile = _profile(toolKey: tool);
+        final h = _Harness(now: now, profiles: [profile]);
+        h.scheduler.retained.add(profile.id);
+        h.scheduler.plannedTime = false;
+        Future<HeartbeatRunResult> poll(UsageSnapshot snapshot) => h.observe(
+          profile: profile,
+          snapshot: snapshot,
+          fromUsageRefresh: true,
+        );
+
+        await poll(usage(now.subtract(const Duration(minutes: 45))));
+        await poll(usage(now.subtract(const Duration(minutes: 30))));
+        await poll(
+          usage(
+            now.subtract(const Duration(minutes: 15)),
+            used: 12,
+            reset: now.add(const Duration(hours: 2)),
+          ),
+        );
+        expect(h.command.calls, 0);
+        expect(h.probe.calls, 0);
+        expect(h.scheduler.cancelled, isEmpty);
+        final next = now.add(const Duration(hours: 5));
+        h.probe.results.addAll([
+          usage(now.add(const Duration(seconds: 2)), used: 2, reset: next),
+          usage(now.add(const Duration(seconds: 7)), used: 2, reset: next),
+        ]);
+        final result = await poll(usage(now));
+        expect(result.outcome, HeartbeatOutcome.verified);
+        expect(result.verifiedResetAt, next);
+        expect(h.repository.states[profile.id]?.observation?.limitId, limit);
+        await poll(usage(now.add(const Duration(minutes: 15)), reset: next));
+        await poll(usage(now));
+        expect(h.command.calls, 1);
+        expect(h.probe.calls, 2);
+      },
+    );
+
+    test(
+      '$tool follows the reported five-hour reset instead of a fixed quarter-hour',
+      () async {
+        final profile = _profile(toolKey: tool);
+        final h = _Harness(now: now, profiles: [profile]);
+        h.scheduler.retained.add(profile.id);
+        final end = now.subtract(const Duration(minutes: 1));
+        await h.observe(
+          profile: profile,
+          snapshot: usage(
+            now.subtract(const Duration(minutes: 14)),
+            used: 37,
+            reset: end,
+          ),
+          fromUsageRefresh: true,
+        );
+        expect(h.command.calls, 0);
+        final next = now.add(const Duration(hours: 5));
+        h.probe.results.addAll([
+          usage(now.add(const Duration(seconds: 2)), reset: next),
+          usage(now.add(const Duration(seconds: 7)), reset: next),
+        ]);
+        final result = await h.observe(
+          profile: profile,
+          snapshot: usage(now, reset: next),
+          fromUsageRefresh: true,
+        );
+        expect(result.verifiedResetAt, next);
+        expect(h.command.calls, 1);
+        await h.observe(
+          profile: profile,
+          snapshot: usage(now.add(const Duration(minutes: 15)), reset: next),
+          fromUsageRefresh: true,
+        );
+        expect(h.command.calls, 1);
+      },
+    );
+
+    test(
+      '$tool an accepted prompt without a verified reset is not repeated at the next poll',
+      () async {
+        final profile = _profile(toolKey: tool);
+        final h = _Harness(now: now, profiles: [profile]);
+        h.scheduler.retained.add(profile.id);
+        h.probe.results.addAll([
+          usage(now),
+          usage(now.add(const Duration(seconds: 2))),
+          usage(now.add(const Duration(seconds: 7))),
+        ]);
+        expect(
+          (await h.scheduled(profile.id)).outcome,
+          HeartbeatOutcome.unverified,
+        );
+        final later = now.add(const Duration(minutes: 15));
+        final retry = _Harness(now: later, profiles: [profile]);
+        retry.scheduler.retained.add(profile.id);
+        retry.repository.states.addAll(h.repository.states);
+        retry.probe.results.add(usage(later));
+        expect(
+          (await retry.scheduled(profile.id)).outcome,
+          HeartbeatOutcome.skipped,
+        );
+        expect(retry.command.calls, 0);
+      },
+    );
+
+    test(
+      '$tool scheduled check starts an idle window, observing an exhausted week does not',
+      () async {
+        final profile = _profile(toolKey: tool);
+        final h = _Harness(now: now, profiles: [profile]);
+        h.scheduler.retained.add(profile.id);
+        final next = now.add(const Duration(hours: 5));
+        h.probe.results.addAll([
+          usage(now, weekly: 100),
+          usage(now),
+          usage(now.add(const Duration(seconds: 2)), used: 2, reset: next),
+          usage(now.add(const Duration(seconds: 7)), used: 2, reset: next),
+        ]);
+        expect(
+          (await h.scheduled(profile.id)).outcome,
+          HeartbeatOutcome.skipped,
+        );
+        expect(h.command.calls, 0);
+        expect(
+          (await h.scheduled(profile.id)).outcome,
+          HeartbeatOutcome.verified,
+        );
+        expect(h.command.calls, 1);
+      },
+    );
+
+    if (tool == 'codex') continue;
+    test(
+      '$tool manual command checks quota and skips an active window',
+      () async {
+        final profile = _profile(toolKey: tool);
+        final h = _Harness(now: now, profiles: [profile]);
+        h.probe.results.add(
+          usage(now, used: 0.5, reset: now.add(const Duration(hours: 1))),
+        );
+        expect(
+          (await h.run(profileId: profile.id)).outcome,
+          HeartbeatOutcome.skipped,
+        );
+        expect(h.command.calls, 0);
+        expect(h.probe.calls, 1);
+      },
+    );
+  }
+
   test(
     'the operation waits for publication of both verification samples',
     () async {
@@ -428,7 +618,7 @@ void main() {
     expect(result.outcome, HeartbeatOutcome.unverified);
     expect(
       result.message,
-      'Heartbeat completado y datos consultados. OpenAI aún no confirma el reinicio del ciclo de 30 días.',
+      'Heartbeat completado y datos consultados. El proveedor aún no confirma el reinicio del ciclo de 30 días.',
     );
     expect(harness.command.calls, 1);
     expect(harness.activity.kinds, [HeartbeatActivityKind.unverified]);
@@ -484,6 +674,7 @@ final class _Harness {
       execute: execute,
     );
     run = RunHeartbeat(
+      observe: observe,
       discovery: discovery,
       repository: repository,
       scheduler: scheduler,
@@ -519,6 +710,9 @@ final class _ProfileRepository implements ProfileRepository {
 
   final Map<String, Profile> _profiles;
   int findCalls = 0;
+
+  @override
+  Future<List<Profile>> listAll() async => _profiles.values.toList();
 
   @override
   Future<Profile?> findById(String profileId) async {
@@ -700,11 +894,12 @@ final class _Activity implements HeartbeatActivityRecorder {
 
 Profile _profile({
   String id = 'profile',
+  String toolKey = 'codex',
   bool isAvailable = true,
   bool hasAuthFile = true,
 }) => Profile(
   id: id,
-  toolKey: 'codex',
+  toolKey: toolKey,
   profileName: id,
   displayName: id,
   profileHome: '/tmp/$id',

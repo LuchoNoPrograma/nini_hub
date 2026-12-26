@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nini_hub/features/profiles/application/profile_management.dart';
@@ -34,20 +35,25 @@ void main() {
     );
     await tester.tap(find.text('Abrir'));
     await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextFormField).first, 'te');
+    expect(find.text('Te'), findsOneWidget);
+    await tester.enterText(find.byType(TextFormField).first, '');
+    expect(find.text('Te'), findsNothing);
     await tester.enterText(find.byType(TextFormField).first, 'team');
     await tester.tap(find.text('Crear y vincular'));
     await tester.pumpAndSettle();
     expect(fixture.store.events, isEmpty);
     expect(find.text('Nuevo perfil'), findsOneWidget);
     expect(find.text('team'), findsOneWidget);
+    expect(find.text('Team'), findsOneWidget);
     proceed = true;
     await tester.tap(find.text('Crear y vincular'));
     await tester.pumpAndSettle();
     expect(selectedTools, ['codex', 'codex']);
-    expect(
-      fixture.store.events.first,
+    expect(fixture.store.events, [
       'lifecycle.create:codex:team:shared:false',
-    );
+      'save:profile-id:Team',
+    ]);
     expect(find.text('Nuevo perfil'), findsNothing);
   });
 
@@ -81,8 +87,13 @@ void main() {
       );
       expect(fixture.store.events, isEmpty);
 
-      await tester.enterText(find.byType(TextFormField).first, 'team_02');
+      await tester.enterText(find.byType(TextFormField).last, 'Manual');
+      await tester.enterText(find.byType(TextFormField).last, '');
+      await tester.enterText(find.byType(TextFormField).first, 'team_01');
+      expect(find.text('Team_01'), findsOneWidget);
       await tester.enterText(find.byType(TextFormField).last, 'Equipo');
+      await tester.enterText(find.byType(TextFormField).first, 'team_02');
+      expect(find.text('Equipo'), findsOneWidget);
       await tester.tap(find.text('Crear y vincular'));
       await tester.pumpAndSettle();
 
@@ -166,6 +177,92 @@ void main() {
     expect(fixture.store.events, ['lifecycle.delete:profile-id']);
     expect(fixture.store.profiles, isEmpty);
   });
+
+  testWidgets(
+    'create dialog shows copyable verification link on eligibility failure and preserves form for retry',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(900, 620));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      const verifyUrl =
+          'https://accounts.google.com/v3/signin/continue?flowName=verify';
+      String? errorMessage;
+      String? actionUrl;
+      final copied = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copied.add((call.arguments as Map)['text'] as String);
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+
+      await tester.pumpWidget(
+        _Harness(
+          label: 'Abrir creación',
+          onPressed: (context) async {
+            await showCreateProfileDialog(
+              context,
+              create: (command) async {
+                errorMessage =
+                    'No se pudo vincular la cuenta: Google todavía no habilita Antigravity para esta cuenta.';
+                actionUrl = verifyUrl;
+                return null;
+              },
+              readError: () => errorMessage,
+              readActionUrl: () => actionUrl,
+            );
+          },
+        ),
+      );
+
+      await tester.tap(find.text('Abrir creación'));
+      await tester.pumpAndSettle();
+
+      // Switch tool to Antigravity CLI and verify non-auto-open helper text.
+      await tester.tap(find.byKey(const ValueKey('create-tool-agy-cli')));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('en el navegador que prefieras'),
+        findsOneWidget,
+      );
+
+      await tester.enterText(find.byType(TextFormField).first, 'luis');
+      await tester.tap(find.text('Crear y vincular'));
+      await tester.pumpAndSettle();
+
+      // Error panel exposes the verification link with Copy and Open actions.
+      expect(find.text('Enlace de verificación'), findsOneWidget);
+      expect(find.text(verifyUrl), findsOneWidget);
+      expect(find.text('luis'), findsOneWidget);
+
+      final copyButton = find.widgetWithText(FilledButton, 'Copiar enlace');
+      await tester.ensureVisible(copyButton);
+      await tester.tap(copyButton);
+      await tester.pump();
+      expect(copied, [verifyUrl]);
+      expect(find.text('Enlace de verificación copiado.'), findsOneWidget);
+      expect(
+        find.widgetWithText(OutlinedButton, 'Abrir navegador'),
+        findsOneWidget,
+      );
+
+      // Switching tool clears the stale Antigravity verification error.
+      final codex = find.byKey(const ValueKey('create-tool-codex'));
+      await tester.ensureVisible(codex);
+      await tester.tap(codex);
+      await tester.pumpAndSettle();
+      expect(find.text('Enlace de verificación'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
 
 final class _Harness extends StatelessWidget {
@@ -241,6 +338,9 @@ final class _Repository implements ProfileRepository {
   const _Repository(this.store);
 
   final _Store store;
+
+  @override
+  Future<List<Profile>> listAll() async => List.of(store.profiles);
 
   @override
   Future<Profile?> findById(String profileId) async {

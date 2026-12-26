@@ -158,6 +158,9 @@ app -> composicion de implementaciones concretas
 - Conservar cambios concurrentes y no modificar artefactos generados o de build.
 - `scripts_personales/` esta ignorado y se conserva fuera de Git salvo
   autorizacion expresa. Validar sus permisos y contenido durante cada cambio.
+- Cuando el usuario pida "instacompilar" o "compilar e instalar", ejecutar
+  `scripts_personales/instacompilado.sh` usando el `HOME` real del usuario
+  (verificarlo si el agente corre con `HOME` redirigido en un perfil aislado).
 
 ## Validacion
 

@@ -167,6 +167,99 @@ void main() {
     );
   });
 
+  test(
+    'antigravity availability, status filter, and reset sort ignore Claude/GPT pool',
+    () {
+      final base = DateTime.utc(2026, 12, 13, 20);
+      final snapshot = AccountSnapshot([
+        _agyAccount(
+          id: 'beita',
+          displayName: 'Beita',
+          gemini5hUsed: 0,
+          geminiWeeklyUsed: 100,
+          geminiResetAt: base.add(const Duration(days: 2)),
+          thirdPartyWeeklyUsed: 0,
+          thirdPartyResetAt: base.add(const Duration(minutes: 30)),
+        ),
+        _agyAccount(
+          id: 'kawaii',
+          displayName: 'Kawaii21',
+          gemini5hUsed: 10,
+          geminiWeeklyUsed: 55,
+          geminiResetAt: base.add(const Duration(hours: 3)),
+          thirdPartyWeeklyUsed: 0,
+        ),
+        _agyAccount(
+          id: 'luis',
+          displayName: 'Luis',
+          gemini5hUsed: 0,
+          geminiWeeklyUsed: 99,
+          geminiResetAt: base.add(const Duration(hours: 12)),
+          thirdPartyWeeklyUsed: 0,
+        ),
+        _agyAccount(
+          id: 'moralinetor',
+          displayName: 'Moralinetor',
+          gemini5hUsed: 18,
+          geminiWeeklyUsed: 26,
+          geminiResetAt: base.add(const Duration(hours: 1)),
+          thirdPartyWeeklyUsed: 0,
+        ),
+        _agyAccount(
+          id: 'igo',
+          displayName: 'Igo',
+          gemini5hUsed: 13,
+          geminiWeeklyUsed: 96,
+          geminiResetAt: base.add(const Duration(hours: 2)),
+          thirdPartyWeeklyUsed: 49,
+        ),
+      ]);
+
+      expect(
+        _ids(
+          snapshot.visible(
+            const AccountQuery(
+              toolKey: 'agy-cli',
+              sort: AccountSortMode.availability,
+            ),
+          ),
+        ),
+        ['moralinetor', 'kawaii', 'igo', 'beita', 'luis'],
+      );
+      expect(
+        _ids(
+          snapshot.visible(
+            const AccountQuery(
+              toolKey: 'agy-cli',
+              status: AccountStatusFilter.ready,
+              sort: AccountSortMode.availability,
+            ),
+          ),
+        ),
+        ['moralinetor', 'kawaii', 'igo'],
+      );
+      expect(
+        _ids(
+          snapshot.visible(
+            const AccountQuery(
+              toolKey: 'agy-cli',
+              status: AccountStatusFilter.quotaExhausted,
+            ),
+          ),
+        ),
+        ['beita', 'luis'],
+      );
+      expect(
+        _ids(
+          snapshot.visible(
+            const AccountQuery(toolKey: 'agy-cli', sort: AccountSortMode.reset),
+          ),
+        ),
+        ['moralinetor', 'igo', 'kawaii', 'luis', 'beita'],
+      );
+    },
+  );
+
   test('load returns the repository order in an immutable snapshot', () async {
     final events = <String>[];
     final stored = [_account(id: 'zeta', displayName: 'Zeta')];
@@ -379,6 +472,9 @@ final class _MemoryProfileRepository implements ProfileRepository {
   final Object? saveError;
 
   @override
+  Future<List<Profile>> listAll() async => const [];
+
+  @override
   Future<Profile?> findById(String profileId) async => null;
 
   @override
@@ -478,6 +574,76 @@ Account _account({
         ? check
         : null,
     lastSuccessfulWindows: const [],
+    resetCredits: null,
+  );
+}
+
+Account _agyAccount({
+  required String id,
+  required String displayName,
+  required double gemini5hUsed,
+  required double geminiWeeklyUsed,
+  required double thirdPartyWeeklyUsed,
+  DateTime? geminiResetAt,
+  DateTime? thirdPartyResetAt,
+}) {
+  final now = DateTime.utc(2026, 12, 13, 20);
+  final check = AccountUsageCheck(
+    state: AccountUsageState.success,
+    startedAt: now,
+  );
+  final windows = [
+    AccountQuotaWindow(
+      limitId: 'antigravity',
+      limitName: 'Gemini',
+      windowType: 'primary',
+      usedPercent: gemini5hUsed,
+      windowDurationMinutes: 300,
+    ),
+    AccountQuotaWindow(
+      limitId: 'antigravity',
+      limitName: 'Gemini',
+      windowType: 'secondary',
+      usedPercent: geminiWeeklyUsed,
+      windowDurationMinutes: 10080,
+      resetsAt: geminiResetAt,
+    ),
+    AccountQuotaWindow(
+      limitId: 'antigravity-3p',
+      limitName: 'Claude y GPT',
+      windowType: 'primary',
+      usedPercent: 0,
+      windowDurationMinutes: 300,
+      resetsAt: thirdPartyResetAt,
+    ),
+    AccountQuotaWindow(
+      limitId: 'antigravity-3p',
+      limitName: 'Claude y GPT',
+      windowType: 'secondary',
+      usedPercent: thirdPartyWeeklyUsed,
+      windowDurationMinutes: 10080,
+    ),
+  ];
+  return Account(
+    profile: Profile(
+      id: id,
+      toolKey: 'agy-cli',
+      profileName: id,
+      commandName: 'agy-$id',
+      displayName: displayName,
+      profileHome: '/profiles/$id',
+      source: ProfileSource.multiCli,
+      kind: ProfileKind.full,
+      hasAuthFile: true,
+      isAvailable: true,
+      isFavorite: false,
+    ),
+    metadata: null,
+    costShares: const [],
+    currentCheck: check,
+    currentWindows: windows,
+    lastSuccessfulCheck: check,
+    lastSuccessfulWindows: windows,
     resetCredits: null,
   );
 }

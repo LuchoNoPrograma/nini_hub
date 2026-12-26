@@ -143,6 +143,7 @@ class CodexAppServerClient {
         dailyUsage: daily,
         resetCredits: credits.$1,
         nextCreditExpiry: credits.$2,
+        nextCreditId: credits.$3,
         errorCode: metadataFailureCode ?? (partial ? 'PARTIAL_METADATA' : null),
         errorMessage: partial
             ? _joinErrors(limitsError, usageError, windows.isNotEmpty)
@@ -208,6 +209,7 @@ class CodexAppServerClient {
   Future<String> consumeResetCredit(
     Profile profile, {
     required String idempotencyKey,
+    String? creditId,
   }) async {
     if (!Directory(profile.profileHome).existsSync()) {
       throw const CodexResetCreditNotSent('La carpeta del perfil no existe.');
@@ -234,6 +236,7 @@ class CodexAppServerClient {
       }
       final result = await rpc.request('account/rateLimitResetCredit/consume', {
         'idempotencyKey': idempotencyKey,
+        'creditId': ?creditId,
       });
       return result['outcome']?.toString() ?? '';
     } on CodexAppServerFailure catch (error) {
@@ -520,11 +523,18 @@ class CodexAppServerClient {
       }
     }
     final values = output.values.toList()
-      ..sort(
-        (a, b) => (a.windowDurationMinutes ?? 1 << 30).compareTo(
+      ..sort((a, b) {
+        final leftLimit = a.limitId.trim().toLowerCase();
+        final rightLimit = b.limitId.trim().toLowerCase();
+        if (leftLimit != rightLimit) {
+          if (leftLimit == 'codex') return -1;
+          if (rightLimit == 'codex') return 1;
+          return leftLimit.compareTo(rightLimit);
+        }
+        return (a.windowDurationMinutes ?? 1 << 30).compareTo(
           b.windowDurationMinutes ?? 1 << 30,
-        ),
-      );
+        );
+      });
     return values;
   }
 
@@ -573,12 +583,15 @@ class CodexAppServerClient {
     return output;
   }
 
-  static (int, DateTime?) _parseResetCredits(Map<String, dynamic> result) {
+  static (int, DateTime?, String?) _parseResetCredits(
+    Map<String, dynamic> result,
+  ) {
     final raw = result['rateLimitResetCredits'];
-    if (raw is! Map) return (0, null);
+    if (raw is! Map) return (0, null, null);
     final map = _stringMap(raw);
     final count = _integer(map['availableCount']) ?? 0;
-    final expiries = <DateTime>[];
+    DateTime? nextExpiry;
+    String? nextId;
     if (map['credits'] is List) {
       for (final item in map['credits'] as List) {
         if (item is! Map) continue;
@@ -587,11 +600,16 @@ class CodexAppServerClient {
           continue;
         }
         final expiry = _date(credit['expiresAt']);
-        if (expiry != null) expiries.add(expiry);
+        if (expiry == null ||
+            (nextExpiry != null && !expiry.isBefore(nextExpiry))) {
+          continue;
+        }
+        nextExpiry = expiry;
+        final id = credit['id'];
+        nextId = id is String && id.isNotEmpty ? id : null;
       }
     }
-    expiries.sort();
-    return (count, expiries.firstOrNull);
+    return (count, nextExpiry, nextId);
   }
 
   static String _joinErrors(

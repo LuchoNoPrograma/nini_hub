@@ -583,6 +583,30 @@ void main() {
       await process.dispose();
     });
 
+    test('names the credit to spend when the caller picks one', () async {
+      final profile = await _managedProfile(scratch);
+      final requests = <Map<String, dynamic>>[];
+      final process = processFor(
+        requests,
+        (process, request) => process.respond(request, {'outcome': 'reset'}),
+      );
+      final consumer = CodexResetCreditConsumer.current(
+        () => CodexAppServerClient(processStarter: (_) async => process),
+      );
+
+      await consumer.consume(
+        profile,
+        attemptId: 'attempt-1',
+        creditId: 'credit-1',
+      );
+
+      expect(requests.last['params'], {
+        'idempotencyKey': 'attempt-1',
+        'creditId': 'credit-1',
+      });
+      await process.dispose();
+    });
+
     test('a transient failure is never retried by the client', () async {
       final profile = await _managedProfile(scratch);
       final requests = <Map<String, dynamic>>[];
@@ -693,6 +717,87 @@ void main() {
         await process.dispose();
       }
     });
+  });
+
+  test('reports the id of the available credit that expires first', () async {
+    final profile = await _managedProfile(scratch);
+    final process = _FakeCodexProcess((process, request) {
+      Map<String, Object?> credit(String id, int expiresAt, String status) => {
+        'id': id,
+        'expiresAt': expiresAt,
+        'status': status,
+      };
+      process.respond(request, switch (request['method']) {
+        'account/read' => <String, Object?>{
+          'account': {'email': 'owner@example.test', 'planType': 'plus'},
+        },
+        'account/rateLimits/read' => <String, Object?>{
+          'rateLimitResetCredits': {
+            'availableCount': 2,
+            'credits': [
+              credit('late', 1798300000, 'available'),
+              credit('used', 1798100000, 'redeemed'),
+              credit('soon', 1798200000, 'available'),
+            ],
+          },
+        },
+        _ => <String, Object?>{},
+      });
+    });
+    final client = CodexAppServerClient(processStarter: (_) async => process);
+    final result = await client.refresh(profile);
+    await process.dispose();
+
+    expect(result.resetCredits, 2);
+    expect(result.nextCreditId, 'soon');
+    expect(
+      result.nextCreditExpiry?.toUtc(),
+      DateTime.fromMillisecondsSinceEpoch(1798200000000, isUtc: true),
+    );
+  });
+
+  test('groups rate limit windows by limitId with codex first', () async {
+    final profile = await _managedProfile(scratch);
+    final process = _FakeCodexProcess((process, request) {
+      final method = request['method'];
+      final result = switch (method) {
+        'initialize' => <String, Object?>{},
+        'account/read' => <String, Object?>{
+          'account': {'email': 'owner@example.test', 'planType': 'plus'},
+        },
+        'account/rateLimits/read' => <String, Object?>{
+          'rateLimitsByLimitId': {
+            'codex_bengalfox': {
+              'limitId': 'codex_bengalfox',
+              'limitName': 'Spark',
+              'primary': {'usedPercent': 10, 'windowDurationMins': 300},
+              'secondary': {'usedPercent': 20, 'windowDurationMins': 10080},
+            },
+            'codex': {
+              'limitId': 'codex',
+              'primary': {'usedPercent': 30, 'windowDurationMins': 300},
+              'secondary': {'usedPercent': 40, 'windowDurationMins': 10080},
+            },
+          },
+        },
+        'account/usage/read' => <String, Object?>{'dailyUsageBuckets': []},
+        _ => throw StateError('Unexpected method: $method'),
+      };
+      process.respond(request, result);
+    });
+    final client = CodexAppServerClient(processStarter: (_) async => process);
+    final result = await client.refresh(profile);
+    await process.dispose();
+
+    expect(
+      result.windows.map((w) => '${w.limitId}:${w.windowDurationMinutes}'),
+      [
+        'codex:300',
+        'codex:10080',
+        'codex_bengalfox:300',
+        'codex_bengalfox:10080',
+      ],
+    );
   });
 }
 

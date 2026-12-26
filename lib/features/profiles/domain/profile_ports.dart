@@ -1,6 +1,8 @@
 import 'package:nini_hub/features/profiles/domain/profile.dart';
 
 abstract interface class ProfileRepository {
+  Future<List<Profile>> listAll();
+
   Future<Profile?> findById(String profileId);
 
   Future<void> saveDisplayData({

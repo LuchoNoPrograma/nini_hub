@@ -29,6 +29,7 @@ final class DriftUsageCalendarRepository implements UsageCalendarRepository {
       target.add(
         UsageAccountDay(
           profileId: data['profile_id']! as String,
+          toolKey: data['tool_key']! as String,
           displayName: data['display_name']! as String,
           email: data['email']! as String,
           tokens: _integer(data['tokens']),
@@ -184,6 +185,7 @@ historical_emails AS (
 )
 SELECT days.profile_id,
        days.day_key,
+       profiles.tool_key,
        profiles.display_name,
        CASE
          WHEN TRIM(COALESCE(metadata.account_email, '')) <> ''

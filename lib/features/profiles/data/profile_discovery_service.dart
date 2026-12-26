@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:drift/drift.dart';
@@ -77,7 +78,7 @@ class ProfileDiscoveryService implements ProfileDiscovery {
   ) async {
     try {
       final tools = await _requiredClient.tools();
-      return _synchronize(profiles: profiles, tools: tools);
+      return await _synchronize(profiles: profiles, tools: tools);
     } on NiniAgentsReadFailure {
       throw const ProfileDiscoveryUnavailableFailure();
     }
@@ -92,12 +93,76 @@ class ProfileDiscoveryService implements ProfileDiscovery {
       _client ??
       (throw StateError('ProfileDiscoveryService requires Nini Agents.'));
 
+  Future<Profile> publishCreatedProfile(Profile draft) {
+    final operation = _discoveryTail.then((_) => _publishCreatedProfile(draft));
+    _discoveryTail = operation.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return operation;
+  }
+
+  Future<Profile> _publishCreatedProfile(Profile draft) async {
+    final now = DateTime.now().toUtc();
+    final source = draft.source == ProfileSource.defaultProfile
+        ? 'default'
+        : 'multicli';
+    late final CliProfile persisted;
+    await database.transaction(() async {
+      final existingByPath =
+          await (database.select(database.cliProfiles)
+                ..where((row) => row.profileHome.equals(draft.profileHome)))
+              .getSingleOrNull();
+      final existingByIdentity =
+          existingByPath ??
+          await (database.select(database.cliProfiles)..where(
+                (row) =>
+                    row.toolKey.equals(draft.toolKey) &
+                    row.profileName.equals(draft.profileName) &
+                    row.profileSource.equals(source),
+              ))
+              .getSingleOrNull();
+      final id = existingByIdentity?.id ?? draft.id;
+      await database
+          .into(database.cliProfiles)
+          .insertOnConflictUpdate(
+            CliProfilesCompanion.insert(
+              id: id,
+              toolKey: Value(draft.toolKey),
+              profileName: draft.profileName,
+              commandName: Value(draft.commandName),
+              displayName: draft.displayName,
+              profileHome: draft.profileHome,
+              profileSource: source,
+              profileType: draft.kind.name,
+              hasAuthFile: const Value(true),
+              isAvailable: const Value(true),
+              isFavorite: Value(
+                existingByIdentity?.isFavorite ?? draft.isFavorite,
+              ),
+              createdAt: existingByIdentity?.createdAt ?? now,
+              lastDiscoveredAt: now,
+              lastLaunchedAt: Value(existingByIdentity?.lastLaunchedAt),
+            ),
+          );
+      persisted = await (database.select(
+        database.cliProfiles,
+      )..where((row) => row.id.equals(id))).getSingle();
+    });
+    return ProfileMapper.fromRow(persisted);
+  }
+
   Future<List<CliProfile>> _discoverProfiles() async {
     try {
       final root = await profilesRoot();
-      final profiles = await _requiredClient.list(profilesRoot: root);
-      final tools = await _requiredClient.tools();
-      return _synchronize(profiles: profiles, tools: tools, root: root);
+      final listFuture = _requiredClient.list(profilesRoot: root);
+      final toolsFuture = _requiredClient.tools();
+      unawaited(
+        toolsFuture.then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+      );
+      final profiles = await listFuture;
+      final tools = await toolsFuture;
+      return await _synchronize(profiles: profiles, tools: tools, root: root);
     } on NiniAgentsReadFailure {
       throw const ProfileDiscoveryUnavailableFailure();
     }

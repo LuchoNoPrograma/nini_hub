@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
@@ -8,6 +10,9 @@ import 'package:nini_hub/core/widgets/app_primitives.dart';
 import 'package:nini_hub/features/activity/domain/activity_log.dart';
 import 'package:nini_hub/features/activity/presentation/controllers/activity_controller.dart';
 import 'package:nini_hub/features/activity/presentation/state/activity_state.dart';
+import 'package:nini_hub/features/profiles/domain/profile.dart';
+import 'package:nini_hub/features/profiles/domain/profile_provider.dart';
+import 'package:nini_hub/features/profiles/presentation/profile_provider_icon.dart';
 
 class ActivityView extends ConsumerStatefulWidget {
   const ActivityView({super.key});
@@ -26,6 +31,8 @@ class _ActivityViewState extends ConsumerState<ActivityView> {
   // Log shown in the inspector during this visit when the user has not picked
   // one. Without it the detail jumped to every newer log while being read.
   String? _shownLogId;
+
+  final Set<String> _expandedRounds = {};
 
   ActivityLog? _stickySelection(ActivityState state, List<ActivityLog> logs) {
     if (logs.isEmpty) {
@@ -58,22 +65,30 @@ class _ActivityViewState extends ConsumerState<ActivityView> {
     final controller = ref.read(activityControllerProvider.notifier);
     final logs = state.visibleLogs;
     final selected = _stickySelection(state, logs);
+    final profiles = <String, Profile>{
+      for (final profile in ref.watch(
+        profilesControllerProvider.select((state) => state.profiles),
+      ))
+        profile.id: profile,
+    };
 
     return Column(
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(18, 17, 18, 13),
-          child: SectionTitle(
-            title: 'Log',
-            subtitle: 'Comandos ejecutados y su salida técnica.',
-            trailing: AppIconButton(
-              tooltip: 'Limpiar historial',
-              onPressed: state.logs.isEmpty || state.isBusy
-                  ? null
-                  : () => _clear(controller),
-              icon: Icons.delete_sweep_outlined,
-            ),
-          ),
+        _ActivityToolbar(
+          searchController: searchController,
+          state: state,
+          profiles: profiles,
+          visibleCount: logs.length,
+          onSearchChanged: controller.setSearch,
+          onClearSearch: () {
+            searchController.clear();
+            controller.setSearch('');
+          },
+          onStatusChanged: controller.setStatusFilter,
+          onProfileChanged: controller.setProfileFilter,
+          onClear: state.logs.isEmpty || state.isBusy
+              ? null
+              : () => _clear(controller),
         ),
         // Fixed height: the list below must not shift when work starts or ends.
         SizedBox(
@@ -94,18 +109,6 @@ class _ActivityViewState extends ConsumerState<ActivityView> {
             onRetry: controller.load,
             onDismiss: controller.clearFailure,
           ),
-        _ActivityToolbar(
-          searchController: searchController,
-          status: state.statusFilter,
-          visibleCount: logs.length,
-          totalCount: state.logs.length,
-          onSearchChanged: controller.setSearch,
-          onClearSearch: () {
-            searchController.clear();
-            controller.setSearch('');
-          },
-          onStatusChanged: controller.setStatusFilter,
-        ),
         Expanded(
           child: !state.isInitialized
               ? state.errorMessage != null
@@ -128,17 +131,26 @@ class _ActivityViewState extends ConsumerState<ActivityView> {
                       : 'No hay coincidencias',
                   message: state.logs.isEmpty
                       ? 'Los comandos y sus resultados aparecerán aquí.'
-                      : 'Ajusta la búsqueda o muestra todos los estados.',
+                      : 'Ajusta la búsqueda o quita los filtros.',
                 )
               : LayoutBuilder(
                   builder: (context, constraints) {
                     final splitView = constraints.maxWidth >= 780;
                     final timeline = _ActivityTimeline(
-                      logs: logs,
-                      selectedId: selected?.id,
+                      entries: state.visibleEntries,
+                      profiles: profiles,
+                      expandedRounds: _expandedRounds,
+                      onRoundToggled: (id) => setState(() {
+                        if (!_expandedRounds.remove(id)) {
+                          _expandedRounds.add(id);
+                        }
+                      }),
+                      selectedId: splitView ? selected?.id : null,
                       onSelected: (log) {
                         controller.selectLog(log.id);
-                        if (!splitView) _showLogDetails(log);
+                        if (!splitView) {
+                          _showLogDetails(log, profiles[log.profileId]);
+                        }
                       },
                     );
                     if (!splitView) return timeline;
@@ -150,7 +162,10 @@ class _ActivityViewState extends ConsumerState<ActivityView> {
                             340.0,
                             430.0,
                           ),
-                          child: _LogInspector(log: selected),
+                          child: _LogInspector(
+                            log: selected,
+                            profile: profiles[selected?.profileId],
+                          ),
                         ),
                       ],
                     );
@@ -161,7 +176,7 @@ class _ActivityViewState extends ConsumerState<ActivityView> {
     );
   }
 
-  void _showLogDetails(ActivityLog log) {
+  void _showLogDetails(ActivityLog log, Profile? profile) {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -183,7 +198,11 @@ class _ActivityViewState extends ConsumerState<ActivityView> {
               return null;
             }),
           );
-          return _LogInspector(log: current ?? log, sheet: true);
+          return _LogInspector(
+            log: current ?? log,
+            profile: profile,
+            sheet: true,
+          );
         },
       ),
     );
@@ -264,77 +283,260 @@ class _ActivityFailureBanner extends StatelessWidget {
 class _ActivityToolbar extends StatelessWidget {
   const _ActivityToolbar({
     required this.searchController,
-    required this.status,
+    required this.state,
+    required this.profiles,
     required this.visibleCount,
-    required this.totalCount,
     required this.onSearchChanged,
     required this.onClearSearch,
     required this.onStatusChanged,
+    required this.onProfileChanged,
+    required this.onClear,
   });
 
   final TextEditingController searchController;
-  final ActivityStatusFilter status;
+  final ActivityState state;
+  final Map<String, Profile> profiles;
   final int visibleCount;
-  final int totalCount;
   final ValueChanged<String> onSearchChanged;
   final VoidCallback onClearSearch;
   final ValueChanged<ActivityStatusFilter> onStatusChanged;
+  final ValueChanged<String?> onProfileChanged;
+  final VoidCallback? onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final totalCount = state.logs.length;
+    final title = Text('Log', style: theme.textTheme.headlineMedium);
+    final search = TextField(
+      key: const ValueKey('activity-search'),
+      controller: searchController,
+      onChanged: onSearchChanged,
+      decoration: InputDecoration(
+        hintText: 'Buscar en el log',
+        prefixIcon: const Icon(Icons.search, size: 16),
+        suffixIcon: searchController.text.isEmpty
+            ? null
+            : IconButton(
+                tooltip: 'Borrar búsqueda',
+                onPressed: onClearSearch,
+                icon: const Icon(Icons.close, size: 15),
+              ),
+      ),
+    );
+    final count = Text(
+      visibleCount == totalCount
+          ? '$totalCount eventos'
+          : '$visibleCount de $totalCount',
+      style: theme.textTheme.bodySmall?.copyWith(
+        color: theme.colorScheme.onSurfaceVariant,
+      ),
+    );
+    final filters = [
+      _ProfileMenu(
+        value: state.profileFilter,
+        logs: state.logs,
+        profiles: profiles,
+        onChanged: onProfileChanged,
+      ),
+      _StatusMenu(value: state.statusFilter, onChanged: onStatusChanged),
+    ];
+    final clear = AppIconButton(
+      tooltip: 'Limpiar historial',
+      onPressed: onClear,
+      icon: Icons.delete_sweep_outlined,
+    );
+    return Container(
+      padding: const EdgeInsets.fromLTRB(18, 11, 12, 11),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: theme.colorScheme.outline)),
+      ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          if (constraints.maxWidth < 780) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    title,
+                    const SizedBox(width: 12),
+                    Expanded(child: count),
+                    clear,
+                  ],
+                ),
+                const SizedBox(height: 8),
+                search,
+                const SizedBox(height: 8),
+                Wrap(spacing: 8, runSpacing: 8, children: filters),
+              ],
+            );
+          }
+          return Row(
+            children: [
+              title,
+              const SizedBox(width: 20),
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 360),
+                    child: search,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 14),
+              count,
+              const SizedBox(width: 14),
+              filters.first,
+              const SizedBox(width: 8),
+              filters.last,
+              const SizedBox(width: 4),
+              clear,
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _FilterField extends StatelessWidget {
+  const _FilterField({
+    required this.icon,
+    required this.label,
+    required this.active,
+  });
+
+  final Widget icon;
+  final String label;
+  final bool active;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Container(
-      padding: const EdgeInsets.fromLTRB(18, 9, 18, 9),
+      height: 38,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
       decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerLowest,
-        border: Border.symmetric(
-          horizontal: BorderSide(color: theme.colorScheme.outline),
+        color: active
+            ? theme.colorScheme.primary.withValues(alpha: .1)
+            : theme.colorScheme.surfaceContainer,
+        border: Border.all(
+          color: active ? theme.colorScheme.primary : theme.colorScheme.outline,
         ),
+        borderRadius: BorderRadius.circular(5),
       ),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final search = SizedBox(
-            width: constraints.maxWidth < 560 ? constraints.maxWidth : 270,
-            child: TextField(
-              key: const ValueKey('activity-search'),
-              controller: searchController,
-              onChanged: onSearchChanged,
-              decoration: InputDecoration(
-                hintText: 'Buscar en el log',
-                prefixIcon: const Icon(Icons.search, size: 16),
-                suffixIcon: searchController.text.isEmpty
-                    ? null
-                    : IconButton(
-                        tooltip: 'Borrar búsqueda',
-                        onPressed: onClearSearch,
-                        icon: const Icon(Icons.close, size: 15),
-                      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          icon,
+          const SizedBox(width: 7),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 120),
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Icon(
+            Icons.expand_more,
+            size: 15,
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ProfileMenu extends StatelessWidget {
+  const _ProfileMenu({
+    required this.value,
+    required this.logs,
+    required this.profiles,
+    required this.onChanged,
+  });
+
+  // A popup menu reports a null value as a dismissal.
+  static const _all = '';
+
+  final String? value;
+  final List<ActivityLog> logs;
+  final Map<String, Profile> profiles;
+  final ValueChanged<String?> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final selected = profiles[value];
+    return PopupMenuButton<String>(
+      tooltip: 'Filtrar por cuenta',
+      popUpAnimationStyle: appMenuAnimationStyle,
+      constraints: const BoxConstraints(
+        minWidth: 220,
+        maxWidth: 320,
+        maxHeight: 420,
+      ),
+      initialValue: value ?? _all,
+      onSelected: (id) => onChanged(id == _all ? null : id),
+      position: PopupMenuPosition.under,
+      itemBuilder: (_) {
+        final options =
+            [
+              for (final id in {for (final log in logs) log.profileId})
+                ?profiles[id],
+            ]..sort((left, right) {
+              final byName = left.displayName.toLowerCase().compareTo(
+                right.displayName.toLowerCase(),
+              );
+              return byName != 0
+                  ? byName
+                  : left.toolKey.compareTo(right.toolKey);
+            });
+        return [
+          const PopupMenuItem(value: _all, child: Text('Todas las cuentas')),
+          for (final profile in options)
+            PopupMenuItem(
+              value: profile.id,
+              child: Row(
+                children: [
+                  _ProfileIcon(profile: profile, size: 18),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      profile.displayName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Text(
+                    profileProviderOrNull(profile.toolKey)?.displayName ?? '',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
               ),
             ),
-          );
-          final controls = Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                visibleCount == totalCount
-                    ? '$totalCount eventos'
-                    : '$visibleCount de $totalCount',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(width: 12),
-              _StatusMenu(value: status, onChanged: onStatusChanged),
-            ],
-          );
-          if (constraints.maxWidth < 560) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [search, const SizedBox(height: 8), controls],
-            );
-          }
-          return Row(children: [search, const Spacer(), controls]);
-        },
+        ];
+      },
+      child: _FilterField(
+        icon: selected == null
+            ? Icon(
+                Icons.person_outline,
+                size: 15,
+                color: theme.colorScheme.onSurfaceVariant,
+              )
+            : _ProfileIcon(profile: selected, size: 15),
+        label: value == null
+            ? 'Todas las cuentas'
+            : selected?.displayName ?? 'Cuenta no disponible',
+        active: value != null,
       ),
     );
   }
@@ -348,7 +550,6 @@ class _StatusMenu extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     final label = switch (value) {
       ActivityStatusFilter.running => 'En curso',
       ActivityStatusFilter.error => 'Con errores',
@@ -374,105 +575,148 @@ class _StatusMenu extends StatelessWidget {
           child: Text('Con errores'),
         ),
       ],
-      child: Container(
-        height: 38,
-        padding: const EdgeInsets.symmetric(horizontal: 12),
-        decoration: BoxDecoration(
-          color: theme.colorScheme.surfaceContainer,
-          border: Border.all(color: theme.colorScheme.outline),
-          borderRadius: BorderRadius.circular(5),
+      child: _FilterField(
+        icon: Icon(
+          Icons.filter_list,
+          size: 15,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
         ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.filter_list,
-              size: 15,
-              color: theme.colorScheme.onSurfaceVariant,
-            ),
-            const SizedBox(width: 7),
-            Text(label, style: theme.textTheme.bodySmall),
-            const SizedBox(width: 6),
-            Icon(
-              Icons.expand_more,
-              size: 15,
-              color: theme.colorScheme.onSurfaceVariant,
-            ),
-          ],
-        ),
+        label: label,
+        active: value != ActivityStatusFilter.all,
       ),
     );
   }
 }
 
+class _ProfileIcon extends StatelessWidget {
+  const _ProfileIcon({required this.profile, required this.size});
+
+  final Profile? profile;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final toolKey = profile?.toolKey;
+    if (toolKey == null || profileProviderOrNull(toolKey) == null) {
+      return Icon(
+        Icons.terminal,
+        size: size,
+        color: Theme.of(context).colorScheme.onSurfaceVariant,
+      );
+    }
+    return ProfileProviderIcon(toolKey: toolKey, size: size);
+  }
+}
+
 class _ActivityTimeline extends StatelessWidget {
   const _ActivityTimeline({
-    required this.logs,
+    required this.entries,
+    required this.profiles,
+    required this.expandedRounds,
+    required this.onRoundToggled,
     required this.selectedId,
     required this.onSelected,
   });
 
-  final List<ActivityLog> logs;
+  final List<ActivityEntry> entries;
+  final Map<String, Profile> profiles;
+  final Set<String> expandedRounds;
+  final ValueChanged<String> onRoundToggled;
   final String? selectedId;
   final ValueChanged<ActivityLog> onSelected;
 
   @override
   Widget build(BuildContext context) {
-    final indexById = <String, int>{
-      for (var index = 0; index < logs.length; index++) logs[index].id: index,
+    final rows = <Widget>[];
+    void addLog(ActivityLog log, {bool nested = false}) => rows.add(
+      _ActivityRow(
+        key: ValueKey<String>(log.id),
+        log: log,
+        profile: profiles[log.profileId],
+        nested: nested,
+        selected: log.id == selectedId,
+        onTap: () => onSelected(log),
+      ),
+    );
+    for (final entry in entries) {
+      switch (entry) {
+        case ActivityLogEntry(:final log):
+          addLog(log);
+        case ActivityRoutineEntry(:final id, :final logs):
+          final expanded = expandedRounds.contains(id);
+          rows.add(
+            _RoutineRow(
+              key: ValueKey<String>(id),
+              entry: entry,
+              profiles: profiles,
+              expanded: expanded,
+              selected: !expanded && logs.any((log) => log.id == selectedId),
+              onTap: () => onRoundToggled(id),
+            ),
+          );
+          if (expanded) {
+            for (final log in logs) {
+              addLog(log, nested: true);
+            }
+          }
+      }
+    }
+    final indexByKey = <Key, int>{
+      for (var index = 0; index < rows.length; index++) rows[index].key!: index,
     };
     return ListView.builder(
       key: const PageStorageKey<String>('activity-timeline'),
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      itemCount: logs.length,
+      itemCount: rows.length,
       // Rows keep their identity when a newer log shifts them down, so a row
       // never animates into the state of a different log.
-      findChildIndexCallback: (key) =>
-          key is ValueKey<String> ? indexById[key.value] : null,
-      itemBuilder: (context, index) {
-        final log = logs[index];
-        // No entrance animation: rows scrolled into view appeared late.
-        return _ActivityRow(
-          key: ValueKey<String>(log.id),
-          log: log,
-          selected: log.id == selectedId,
-          onTap: () => onSelected(log),
-        );
-      },
+      findChildIndexCallback: (key) => indexByKey[key],
+      // No entrance animation: rows scrolled into view appeared late.
+      itemBuilder: (context, index) => rows[index],
     );
   }
 }
 
-class _ActivityRow extends StatelessWidget {
-  const _ActivityRow({
-    super.key,
-    required this.log,
+/// Shared frame of every log row: selection, hover, height and time.
+class _TimelineRow extends StatelessWidget {
+  const _TimelineRow({
+    required this.semanticsLabel,
     required this.selected,
     required this.onTap,
+    required this.leading,
+    required this.content,
+    required this.startedAt,
+    this.nested = false,
+    this.expanded,
   });
 
-  final ActivityLog log;
+  final String semanticsLabel;
   final bool selected;
   final VoidCallback onTap;
+  final Widget leading;
+  final Widget content;
+  final DateTime startedAt;
+  final bool nested;
+  final bool? expanded;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final visual = _statusVisual(theme, log.status);
     return Semantics(
       selected: selected,
       button: true,
-      label: '${visual.label}: ${log.summary}',
+      expanded: expanded,
+      label: semanticsLabel,
       child: Material(
         color: selected
             ? theme.colorScheme.primary.withValues(alpha: .07)
+            : nested
+            ? theme.colorScheme.surfaceContainerLow
             : Colors.transparent,
         child: InkWell(
           onTap: onTap,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 150),
-            constraints: const BoxConstraints(minHeight: 78),
-            padding: const EdgeInsets.fromLTRB(18, 10, 12, 10),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 44),
+            padding: EdgeInsets.fromLTRB(nested ? 42 : 16, 6, 16, 6),
             decoration: BoxDecoration(
               border: Border(
                 left: BorderSide(
@@ -486,64 +730,178 @@ class _ActivityRow extends StatelessWidget {
             ),
             child: Row(
               children: [
-                _StatusIcon(
-                  visual: visual,
-                  running: log.status == ActivityLogStatus.running,
-                ),
+                leading,
                 const SizedBox(width: 11),
-                Expanded(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        log.summary,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        log.command,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: theme.colorScheme.onSurface.withValues(
-                            alpha: .78,
-                          ),
-                          fontFamily: 'monospace',
-                          fontWeight: FontWeight.w400,
-                          height: 1.35,
-                          letterSpacing: 0,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
+                Expanded(child: content),
                 const SizedBox(width: 12),
                 Tooltip(
-                  message: formatDateTime(log.startedAt),
+                  message: formatDateTime(startedAt),
                   child: Text(
-                    relativeTime(log.startedAt),
+                    relativeTime(startedAt),
                     style: theme.textTheme.labelSmall?.copyWith(
                       color: theme.colorScheme.onSurfaceVariant,
                     ),
                   ),
                 ),
-                const SizedBox(width: 7),
-                Icon(
-                  Icons.chevron_right,
-                  size: 17,
-                  color: selected
-                      ? theme.colorScheme.primary
-                      : theme.colorScheme.onSurfaceVariant,
-                ),
               ],
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _RoutineRow extends StatelessWidget {
+  const _RoutineRow({
+    super.key,
+    required this.entry,
+    required this.profiles,
+    required this.expanded,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final ActivityRoutineEntry entry;
+  final Map<String, Profile> profiles;
+  final bool expanded;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final muted = theme.textTheme.labelSmall?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
+    final accounts = entry.profileCount;
+    final title = accounts == 1
+        ? '1 cuenta actualizada'
+        : '$accounts cuentas actualizadas';
+    final byTool = <String, Set<String>>{};
+    for (final log in entry.logs) {
+      final profile = profiles[log.profileId];
+      if (profile == null) continue;
+      byTool.putIfAbsent(profile.toolKey, () => {}).add(profile.id);
+    }
+    return _TimelineRow(
+      semanticsLabel: title,
+      selected: selected,
+      expanded: expanded,
+      onTap: onTap,
+      startedAt: entry.logs.first.startedAt,
+      leading: SizedBox(
+        width: 20,
+        child: Icon(
+          expanded ? Icons.expand_less : Icons.expand_more,
+          size: 18,
+          color: theme.colorScheme.onSurfaceVariant,
+        ),
+      ),
+      content: Row(
+        children: [
+          Flexible(
+            child: Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.titleMedium?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          for (final provider in supportedProfileProviders)
+            if (byTool[provider.toolKey] case final ids?) ...[
+              const SizedBox(width: 12),
+              ProfileProviderIcon(toolKey: provider.toolKey, size: 14),
+              const SizedBox(width: 5),
+              Text('${ids.length}', style: muted),
+            ],
+        ],
+      ),
+    );
+  }
+}
+
+class _ActivityRow extends StatelessWidget {
+  const _ActivityRow({
+    super.key,
+    required this.log,
+    required this.profile,
+    required this.nested,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final ActivityLog log;
+  final Profile? profile;
+  final bool nested;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final visual = _statusVisual(theme, log.status);
+    final failed = switch (log.status) {
+      ActivityLogStatus.success || ActivityLogStatus.running => false,
+      _ => true,
+    };
+    final summary = Text(
+      log.summary,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: theme.textTheme.titleMedium,
+    );
+    // A failure is read for its reason; everything else for what was run.
+    final reason = failed ? _failureReason(log, visual.label) : '';
+    final detail = Text(
+      reason.isEmpty ? log.command : reason,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: reason.isEmpty
+          ? theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+              fontFamily: 'monospace',
+              fontWeight: FontWeight.w400,
+              letterSpacing: 0,
+            )
+          : theme.textTheme.bodySmall?.copyWith(color: visual.color),
+    );
+    return _TimelineRow(
+      semanticsLabel: '${visual.label}: ${log.summary}',
+      selected: selected,
+      nested: nested,
+      onTap: onTap,
+      startedAt: log.startedAt,
+      leading: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _StatusIcon(
+            visual: visual,
+            running: log.status == ActivityLogStatus.running,
+          ),
+          const SizedBox(width: 10),
+          _ProfileIcon(profile: profile, size: 18),
+        ],
+      ),
+      content: LayoutBuilder(
+        builder: (context, constraints) {
+          if (constraints.maxWidth < 560) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [summary, const SizedBox(height: 2), detail],
+            );
+          }
+          return Row(
+            children: [
+              // Fixed column: the details of every row line up.
+              SizedBox(width: 250, child: summary),
+              const SizedBox(width: 16),
+              Expanded(child: detail),
+            ],
+          );
+        },
       ),
     );
   }
@@ -558,14 +916,14 @@ class _StatusIcon extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final icon = Container(
-      width: 28,
-      height: 28,
+      width: 20,
+      height: 20,
       alignment: Alignment.center,
       decoration: BoxDecoration(
         color: visual.color.withValues(alpha: .1),
         shape: BoxShape.circle,
       ),
-      child: Icon(visual.icon, size: 15, color: visual.color),
+      child: Icon(visual.icon, size: 13, color: visual.color),
     );
     if (!running) return icon;
     return icon
@@ -575,9 +933,14 @@ class _StatusIcon extends StatelessWidget {
 }
 
 class _LogInspector extends StatelessWidget {
-  const _LogInspector({required this.log, this.sheet = false});
+  const _LogInspector({
+    required this.log,
+    required this.profile,
+    this.sheet = false,
+  });
 
   final ActivityLog? log;
+  final Profile? profile;
   final bool sheet;
 
   @override
@@ -602,8 +965,14 @@ class _LogInspector extends StatelessWidget {
             child: Row(
               children: [
                 Expanded(
-                  child: Text('Detalle', style: theme.textTheme.titleMedium),
+                  child: Text(
+                    item.summary,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.titleLarge,
+                  ),
                 ),
+                const SizedBox(width: 10),
                 _StatusLabel(visual: visual),
                 const SizedBox(width: 4),
                 AppIconButton(
@@ -620,13 +989,6 @@ class _LogInspector extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  item.summary,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.titleLarge,
-                ),
-                const SizedBox(height: 7),
                 Wrap(
                   spacing: 10,
                   runSpacing: 4,
@@ -643,7 +1005,15 @@ class _LogInspector extends StatelessWidget {
                     if (item.profileId != null)
                       _MetaText(
                         icon: Icons.person_outline,
-                        value: item.profileId!,
+                        value: switch (profile) {
+                          final profile? => [
+                            profile.displayName,
+                            ?profileProviderOrNull(
+                              profile.toolKey,
+                            )?.productName,
+                          ].join(' · '),
+                          null => 'Cuenta no disponible',
+                        },
                       ),
                   ],
                 ),
@@ -804,6 +1174,22 @@ _LogStatusVisual _statusVisual(ThemeData theme, ActivityLogStatus status) =>
         theme.colorScheme.error,
       ),
     };
+
+/// First line of a failure; tools that answer in JSON only show its error.
+String _failureReason(ActivityLog log, String fallback) {
+  final output = log.output.trim();
+  if (!output.startsWith('{')) return output.split('\n').first;
+  try {
+    if (jsonDecode(output) case {
+      'error': final String error,
+    } when error.isNotEmpty) {
+      return '$fallback: $error';
+    }
+  } on FormatException {
+    // Truncated or mixed output: the status label is the readable part.
+  }
+  return fallback;
+}
 
 String _formatDuration(Duration duration) {
   final milliseconds = duration.inMilliseconds;

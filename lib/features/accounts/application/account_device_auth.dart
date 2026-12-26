@@ -121,7 +121,7 @@ final class CompleteAccountDeviceAuth {
   void _monitor(Iterable<Profile> profiles) => monitorHeartbeatProfiles(
     profiles.where(
       (profile) =>
-          profile.toolKey == 'codex' &&
+          profileProviderOrNull(profile.toolKey)?.heartbeatModel != null &&
           profile.isAvailable &&
           profile.hasAuthFile,
     ),

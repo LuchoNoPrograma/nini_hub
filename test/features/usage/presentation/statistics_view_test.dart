@@ -76,21 +76,20 @@ void main() {
         ]),
         const Size(900, 600),
       );
-      expect(find.text('Días con registros'), findsOneWidget);
-      expect(find.text('Comprobaciones de uso'), findsOneWidget);
-      expect(find.text('Días con uso'), findsNothing);
+      expect(find.text('0 días con consumo'), findsOneWidget);
+      expect(find.text('Comprobaciones'), findsOneWidget);
       expect(
         find.text('No hay tokens registrados en este período'),
         findsOneWidget,
       );
-      await tester.ensureVisible(find.text('Detalle por día'));
+      await tester.ensureVisible(find.text('Cuenta de prueba'));
       await tester.pumpAndSettle();
-      expect(find.text('Reinicio previsto'), findsOneWidget);
       expect(find.text('Renovación'), findsOneWidget);
       expect(find.text('Comprobación fallida'), findsOneWidget);
       expect(find.text('1 cuenta con registros'), findsOneWidget);
-      expect(find.text('Mínimo disponible del día'), findsOneWidget);
-      expect(find.text('42% disponible'), findsOneWidget);
+      expect(find.text('1 sin tokens registrados'), findsOneWidget);
+      expect(find.text('Cuenta de prueba'), findsOneWidget);
+      expect(find.text('1 fallida'), findsNWidgets(2));
       expect(tester.takeException(), isNull);
     },
   );
@@ -109,7 +108,7 @@ void main() {
         container.read(usageControllerProvider).selectedDay,
         DateTime(2026, 9, 1),
       );
-      expect(find.text('Tokens en Septiembre 2026'), findsOneWidget);
+      expect(find.text('Septiembre 2026'), findsOneWidget);
       for (final range in [7, 14, 30, 90]) {
         await tester.ensureVisible(find.text('$range d'));
         await tester.tap(find.text('$range d'));
@@ -148,7 +147,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Sin actividad registrada'), findsOneWidget);
       expect(tester.takeException(), isNull);
-      await tester.ensureVisible(find.text('Resumen del mes'));
+      await tester.ensureVisible(find.text('Tokens del mes'));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
     }

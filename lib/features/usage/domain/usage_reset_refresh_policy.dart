@@ -78,6 +78,6 @@ abstract final class UsageResetRefreshPolicy {
       // reachedType belongs to the limit group, not to each window. A short
       // exhausted window must not override a known available weekly quota.
       (window.usedPercent != null
-          ? window.usedPercent! >= 100
+          ? window.isExhausted
           : (window.reachedType?.trim().isNotEmpty ?? false));
 }

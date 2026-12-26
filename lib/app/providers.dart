@@ -1,7 +1,9 @@
 import 'package:nini_hub/features/accounts/application/create_linked_account.dart';
 import 'package:nini_hub/features/profiles/data/nini_agents_profile_draft_store.dart';
+import 'package:nini_hub/features/profiles/domain/profile_provider.dart';
 import 'dart:async';
 
+import 'package:nini_hub/features/usage/application/spend_expiring_reset_credits.dart';
 import 'package:nini_hub/features/usage/application/usage_auto_refresh.dart';
 import 'package:nini_hub/features/usage/data/dart_usage_auto_refresh_scheduler.dart';
 import 'package:nini_hub/features/usage/data/serial_usage_operation_gate.dart';
@@ -13,6 +15,7 @@ import 'package:nini_hub/core/process/nini_agents_read_client.dart';
 import 'package:nini_hub/core/process/process_runner.dart';
 import 'package:nini_hub/features/accounts/application/account_device_auth.dart';
 import 'package:nini_hub/features/accounts/application/account_management.dart';
+import 'package:nini_hub/features/accounts/data/agy_account_device_auth_gateway.dart';
 import 'package:nini_hub/features/accounts/data/claude_account_device_auth_gateway.dart';
 import 'package:nini_hub/features/accounts/data/codex_account_device_auth_gateway.dart';
 import 'package:nini_hub/features/accounts/data/drift_account_authentication_store.dart';
@@ -48,11 +51,14 @@ import 'package:nini_hub/features/profiles/presentation/state/profiles_state.dar
 import 'package:nini_hub/features/settings/application/settings.dart';
 import 'package:nini_hub/features/settings/data/desktop_settings_runtime.dart';
 import 'package:nini_hub/features/settings/data/drift_settings_repository.dart';
+import 'package:nini_hub/features/settings/data/nini_agents_mcp_sync_gateway.dart';
+import 'package:nini_hub/features/settings/domain/mcp_sync_gateway.dart';
 import 'package:nini_hub/features/settings/presentation/controllers/settings_controller.dart';
 import 'package:nini_hub/features/settings/presentation/state/settings_state.dart';
 import 'package:nini_hub/features/usage/application/usage_calendar.dart';
 import 'package:nini_hub/features/usage/application/usage_refresh.dart';
 import 'package:nini_hub/features/usage/application/usage_reset_credit.dart';
+import 'package:nini_hub/features/usage/data/agy_usage_provider.dart';
 import 'package:nini_hub/features/usage/data/claude_usage_provider.dart';
 import 'package:nini_hub/features/usage/data/codex_reset_credit_consumer.dart';
 import 'package:nini_hub/features/usage/data/codex_usage_provider.dart';
@@ -72,6 +78,8 @@ import 'package:nini_hub/features/workspaces/data/drift_workspace_selection_stor
 import 'package:nini_hub/features/workspaces/data/nini_agents_agent_launcher.dart';
 import 'package:nini_hub/features/workspaces/presentation/controllers/workspace_controller.dart';
 import 'package:nini_hub/features/workspaces/presentation/state/workspace_state.dart';
+import 'package:nini_hub/providers/antigravity/agy_auth_login_client.dart';
+import 'package:nini_hub/providers/antigravity/agy_usage_client.dart';
 import 'package:nini_hub/providers/claude/claude_auth_login_client.dart';
 import 'package:nini_hub/providers/claude/claude_usage_client.dart';
 import 'package:nini_hub/providers/codex/codex_client_runtime.dart';
@@ -104,6 +112,7 @@ final accountDeviceAuthGatewayProvider = Provider<AccountDeviceAuthGateway>(
       ref.watch(codexClientRuntimeProvider),
     ),
     'claude-cli': ClaudeAccountDeviceAuthGateway(const ClaudeAuthLoginClient()),
+    'agy-cli': AgyAccountDeviceAuthGateway(const AgyAuthLoginClient()),
   }),
 );
 
@@ -117,6 +126,7 @@ final usageProviderProvider = Provider<UsageProvider>(
         renewSession: const ClaudeAuthLoginClient().renewSession,
       ),
     ),
+    'agy-cli': const AgyUsageProvider(AgyUsageClient()),
   }),
 );
 
@@ -201,6 +211,85 @@ final usageAutoRefreshSchedulerProvider =
       return scheduler;
     });
 
+final Provider<SpendExpiringResetCredits>
+spendExpiringResetCreditsProvider = Provider<SpendExpiringResetCredits>((ref) {
+  final database = ref.watch(databaseProvider);
+  final profiles = DriftProfileRepository(database);
+  final runner = ref.watch(processRunnerProvider);
+  final activity = ProcessUsageActivityRecorder(runner);
+  bool isBlocked() {
+    final accounts = ref.read(accountsControllerProvider);
+    return (accounts.isBusy && !accounts.isLoading) ||
+        accounts.authRefreshingProfileIds.isNotEmpty ||
+        ref.read(profilesControllerProvider).isBusy;
+  }
+
+  // The service holds the operation gate; neither step may take it again.
+  final read = RefreshProfileUsage(
+    provider: ref.watch(usageProviderProvider),
+    repository: DriftUsageSnapshotRepository(database),
+    activity: activity,
+    onPersisted: (id, snapshot) =>
+        ref.read(usageAutoRefreshProvider).observe(id, snapshot),
+    canPersist: (profile) async {
+      final current = await profiles.findById(profile.id);
+      return current != null &&
+          UsageAutoRefresh.eligible(current) &&
+          UsageAutoRefresh.sameIdentity(current, profile);
+    },
+  );
+  final consume = ConsumeResetCredit(
+    discovery: ref.watch(profileDiscoveryProvider),
+    consumer: CodexResetCreditConsumer.current(
+      () => ref.read(codexClientRuntimeProvider).current,
+    ),
+    activity: activity,
+    newAttemptId: const Uuid().v4,
+  );
+  final service = SpendExpiringResetCredits(
+    profiles: profiles,
+    gate: ref.watch(usageOperationGateProvider),
+    read: read.call,
+    spend: (id, {required attemptId, required creditId}) =>
+        consume(id, attemptId: attemptId, creditId: creditId, automatic: true),
+    newAttemptId: const Uuid().v4,
+    now: () => DateTime.now().toUtc(),
+    isEnabled: () =>
+        ref.read(settingsControllerProvider).preferences.spendExpiringResets,
+    isBlocked: isBlocked,
+    publish: (id, snapshot) => ref
+        .read(usageControllerProvider.notifier)
+        .projectPersistedSnapshot(id, snapshot),
+    synchronize: () =>
+        ref.read(usageRefreshCoordinatorProvider).synchronizePersistedUsage(),
+    onFailure: (id, error) => runner.addInternalLog(
+      summary: 'Usar resets por vencer',
+      status: 'error',
+      output: ProcessRunner.sanitizeOutput(error.toString()),
+      profileId: id,
+      command: 'usage expiring resets',
+    ),
+  );
+  ref.onDispose(service.dispose);
+  ref.listen(accountsControllerProvider, (_, state) {
+    if (state.isInitialized) service.replaceAccounts(state.accounts);
+  }, fireImmediately: true);
+  return service;
+});
+
+final expiringResetCreditSchedulerProvider =
+    Provider<DartUsageAutoRefreshScheduler>((ref) {
+      final service = ref.watch(spendExpiringResetCreditsProvider);
+      final scheduler = DartUsageAutoRefreshScheduler(
+        check: service.spendDue,
+        nextAt: () => service.nextAt,
+      );
+      ref.onDispose(scheduler.dispose);
+      ref.listen(accountsControllerProvider, (_, _) => scheduler.reschedule());
+      scheduler.start();
+      return scheduler;
+    });
+
 final heartbeatRepositoryProvider = Provider<DriftHeartbeatRepository>(
   (ref) => DriftHeartbeatRepository(ref.watch(databaseProvider)),
 );
@@ -229,8 +318,8 @@ final heartbeatExecuteProvider = Provider<ExecuteHeartbeat>((ref) {
   );
 });
 
-final heartbeatQuotaProbeProvider = Provider<CodexHeartbeatQuotaProbe>(
-  (ref) => CodexHeartbeatQuotaProbe(),
+final heartbeatQuotaProbeProvider = Provider<ProviderHeartbeatQuotaProbe>(
+  (ref) => ProviderHeartbeatQuotaProbe(ref.watch(usageProviderProvider)),
 );
 
 final heartbeatObserveUsageProvider = Provider<ObserveHeartbeatUsage>((ref) {
@@ -320,6 +409,7 @@ final Provider<HeartbeatScheduledProbe> heartbeatScheduledProbeProvider =
 
 final runHeartbeatUseCaseProvider = Provider<RunHeartbeat>(
   (ref) => RunHeartbeat(
+    observe: ref.watch(heartbeatObserveUsageProvider),
     discovery: ref.watch(profileDiscoveryProvider),
     repository: ref.watch(heartbeatRepositoryProvider),
     scheduler: ref.watch(heartbeatSchedulerProvider),
@@ -360,7 +450,7 @@ final heartbeatUsageKeepAliveProvider = Provider<UsageKeepAliveScheduler>(
     runner: ref.watch(processRunnerProvider),
     observe: ({required profile, required snapshot}) => ref.read(
       heartbeatObserveUsageProvider,
-    )(profile: profile, snapshot: snapshot),
+    )(profile: profile, snapshot: snapshot, fromUsageRefresh: true),
     publish: ({required profileId, required snapshot, previousSnapshot}) =>
         ref.read(heartbeatUsageSnapshotPublisherProvider)(
           profileId: profileId,
@@ -554,11 +644,19 @@ final usageRefreshCoordinatorProvider = Provider<UsageRefreshCoordinator>(
   ),
 );
 
+final mcpSyncGatewayProvider = Provider<McpSyncGateway>(
+  (ref) => NiniAgentsMcpSyncGateway(
+    runner: ref.watch(processRunnerProvider),
+    resolveProfilesRoot: ref.watch(profileDiscoveryProvider).profilesRoot,
+  ),
+);
+
 final NotifierProvider<SettingsController, SettingsState>
 settingsControllerProvider =
     NotifierProvider<SettingsController, SettingsState>(
       () => SettingsController.composed((ref) {
         final repository = DriftSettingsRepository(ref.watch(databaseProvider));
+        final mcpSync = ref.watch(mcpSyncGatewayProvider);
         final runtime = DesktopSettingsRuntime(
           discovery: ref.watch(profileDiscoveryProvider),
           heartbeatScheduleSetter: ref
@@ -586,7 +684,12 @@ settingsControllerProvider =
         );
         return SettingsControllerDependencies(
           loadSettings: LoadSettings(repository: repository, runtime: runtime),
-          saveSettings: SaveSettings(repository: repository, runtime: runtime),
+          saveSettings: SaveSettings(
+            repository: repository,
+            runtime: runtime,
+            mcpSync: mcpSync,
+          ),
+          syncMcpServers: SyncMcpServers(gateway: mcpSync),
         );
       }),
     );
@@ -658,6 +761,8 @@ final workspaceControllerProvider =
                   .read(settingsControllerProvider)
                   .preferences
                   .keepTerminalOpenAfterExit,
+              syncMcpBeforeDefaultLaunch: () =>
+                  ref.read(mcpSyncGatewayProvider).sync(globalOnly: true),
             ),
           ),
         );
@@ -674,13 +779,15 @@ final appStartupProvider = FutureProvider<void>((ref) async {
         profiles
             .where(
               (profile) =>
-                  profile.toolKey == 'codex' &&
+                  profileProviderOrNull(profile.toolKey)?.heartbeatModel !=
+                      null &&
                   profile.isAvailable &&
                   profile.hasAuthFile,
             )
             .map((profile) => profile.id),
       );
   ref.read(usageAutoRefreshSchedulerProvider);
+  ref.read(expiringResetCreditSchedulerProvider);
   final accountsState = ref.read(accountsControllerProvider);
   if (accountsState.isInitialized || accountsState.isBusy) return;
   unawaited(ref.read(accountsControllerProvider.notifier).load());

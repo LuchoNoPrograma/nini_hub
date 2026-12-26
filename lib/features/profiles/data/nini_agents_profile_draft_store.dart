@@ -1,5 +1,4 @@
 import 'package:nini_hub/core/process/nini_agents_read_client.dart';
-import 'package:nini_hub/features/profiles/data/drift_profile_repository.dart';
 import 'package:nini_hub/features/profiles/data/profile_discovery_service.dart';
 import 'package:nini_hub/features/profiles/domain/profile.dart';
 import 'package:nini_hub/features/profiles/domain/profile_draft.dart';
@@ -98,26 +97,7 @@ final class _NiniAgentsProfileDraft implements ProfileDraft {
     // Authentication is already confirmed. A publication failure must preserve it.
     finished = true;
     discovery.releasePendingProfile(profile.profileHome);
-    final profiles = await discovery.discover();
-    final published = profiles
-        .where((p) => p.profileHome == profile.profileHome)
-        .firstOrNull;
-    if (published == null) {
-      throw ProfileResultNotFoundFailure(
-        operation: ProfileOperation.create,
-        profileName: profile.profileName,
-        toolKey: profile.toolKey,
-      );
-    }
-    await DriftProfileRepository(discovery.database).saveDisplayData(
-      profileId: published.id,
-      displayName: profile.displayName,
-      isFavorite: false,
-    );
-    return published.withDisplayData(
-      displayName: profile.displayName,
-      isFavorite: false,
-    );
+    return discovery.publishCreatedProfile(profile);
   }
 
   @override

@@ -2,6 +2,7 @@ import 'package:nini_hub/features/heartbeat/domain/heartbeat_daily_schedule.dart
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nini_hub/features/settings/application/settings.dart';
 import 'package:nini_hub/features/settings/domain/app_preferences.dart';
+import 'package:nini_hub/features/settings/domain/mcp_sync_gateway.dart';
 import 'package:nini_hub/features/settings/domain/settings_ports.dart';
 
 void main() {
@@ -143,6 +144,68 @@ void main() {
       ]);
     },
   );
+
+  test(
+    'save triggers MCP sync after runtime updates and preserves preferences on sync failure',
+    () async {
+      final events = <String>[];
+      final repository = _MemorySettingsRepository(
+        AppPreferences.defaults,
+        events,
+      );
+      final runtime = _RecordingSettingsRuntime(events);
+      final gateway = _RecordingMcpSyncGateway(
+        events,
+        failure: const McpSyncFailure(),
+      );
+
+      final result = await SaveSettings(
+        repository: repository,
+        runtime: runtime,
+        mcpSync: gateway,
+      )(AppPreferences.defaults);
+
+      expect(result, isA<SettingsPersistedWithFailure>());
+      expect(
+        (result as SettingsPersistedWithFailure).failure,
+        isA<McpSyncFailure>(),
+      );
+      expect(events, [
+        'save',
+        'keep-alive:true',
+        'timeout:15',
+        'refresh-profiles',
+        'sync-weekly-scheduler',
+        'mcp-sync:',
+      ]);
+    },
+  );
+
+  test('SyncMcpServers forwards profilesRoot to gateway', () async {
+    final events = <String>[];
+    final gateway = _RecordingMcpSyncGateway(events);
+
+    await SyncMcpServers(gateway: gateway)(profilesRoot: '/custom/profiles');
+
+    expect(events, ['mcp-sync:/custom/profiles']);
+  });
+}
+
+final class _RecordingMcpSyncGateway implements McpSyncGateway {
+  _RecordingMcpSyncGateway(this.events, {this.failure});
+
+  final List<String> events;
+  final Object? failure;
+
+  @override
+  Future<void> sync({
+    String? profilesRoot,
+    bool globalOnly = false,
+    bool recordActivity = false,
+  }) async {
+    events.add('mcp-sync:${profilesRoot ?? ''}');
+    if (failure != null) throw failure!;
+  }
 }
 
 final class _MemorySettingsRepository implements SettingsRepository {

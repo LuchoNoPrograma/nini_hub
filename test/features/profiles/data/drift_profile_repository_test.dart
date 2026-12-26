@@ -98,6 +98,49 @@ void main() {
     },
   );
 
+  test(
+    'listAll orders favorites first and filters hidden default profiles',
+    () async {
+      await database
+          .into(database.cliProfiles)
+          .insert(
+            _row(
+              id: 'codex-b',
+              profileHome: '/profiles/codex/b',
+              displayName: 'Beta',
+              isFavorite: false,
+            ),
+          );
+      await database
+          .into(database.cliProfiles)
+          .insert(
+            _row(
+              id: 'codex-a',
+              profileHome: '/profiles/codex/a',
+              displayName: 'Alpha',
+              isFavorite: true,
+            ),
+          );
+      await database
+          .into(database.cliProfiles)
+          .insert(
+            _row(
+              id: 'claude-default',
+              toolKey: 'claude-cli',
+              profileHome: '/profiles/claude/default',
+              profileSource: 'default',
+              profileType: 'base',
+              displayName: 'Claude principal',
+              isFavorite: true,
+            ),
+          );
+
+      final listed = await repository.listAll();
+
+      expect(listed.map((profile) => profile.id), ['codex-a', 'codex-b']);
+    },
+  );
+
   test('rejects unknown persisted source and type values', () async {
     final unknownSource = _row(
       id: 'unknown-source',
@@ -125,22 +168,25 @@ void main() {
 
 CliProfile _row({
   String id = 'profile-id',
+  String toolKey = 'codex',
   String profileHome = '/profiles/team',
   String profileSource = 'multicli',
   String profileType = 'full',
+  String displayName = 'Team',
+  bool isFavorite = true,
   String? commandName = 'codex-team',
 }) => CliProfile(
   id: id,
-  toolKey: 'codex',
+  toolKey: toolKey,
   profileName: 'team',
   commandName: commandName,
-  displayName: 'Team',
+  displayName: displayName,
   profileHome: profileHome,
   profileSource: profileSource,
   profileType: profileType,
   hasAuthFile: true,
   isAvailable: true,
-  isFavorite: true,
+  isFavorite: isFavorite,
   createdAt: DateTime.utc(2025, 1, 2),
   lastDiscoveredAt: DateTime.utc(2025, 2, 3),
   lastLaunchedAt: DateTime.utc(2025, 3, 4),

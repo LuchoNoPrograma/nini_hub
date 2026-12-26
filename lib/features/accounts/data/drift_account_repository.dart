@@ -120,8 +120,8 @@ final class DriftAccountRepository implements AccountRepository {
         : await (database.select(database.quotaWindows)
                 ..where((row) => row.checkId.isIn(selectedCheckIds))
                 ..orderBy([
+                  (row) => OrderingTerm.asc(row.limitId.lower()),
                   (row) => OrderingTerm.asc(row.windowDurationMinutes),
-                  (row) => OrderingTerm.asc(row.limitId),
                 ]))
               .get();
     final successfulIds = successfulChecks.map((check) => check.id).toList();

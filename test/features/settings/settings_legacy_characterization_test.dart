@@ -190,29 +190,33 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Configuración'), findsOneWidget);
-    expect(find.text('APARIENCIA'), findsOneWidget);
-    expect(find.text('CONSULTAS'), findsOneWidget);
-    expect(find.text('TERMINAL'), findsOneWidget);
-    expect(find.text('MULTI-CLI'), findsOneWidget);
-    expect(find.byType(DropdownButtonFormField<String>), findsNWidgets(2));
-    expect(find.byType(Slider), findsNWidgets(3));
-    expect(find.byType(SwitchListTile), findsNWidgets(3));
+    Future<void> openSection(String label) async {
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+
+    expect(find.byKey(const Key('settings-theme')), findsOneWidget);
+    expect(find.byType(DropdownButtonFormField<String>), findsOneWidget);
+    expect(find.byType(Slider), findsOneWidget);
+    expect(find.text('Tarjetas compactas'), findsOneWidget);
     expect(find.byTooltip('Cian'), findsOneWidget);
     expect(find.byTooltip('Menta'), findsOneWidget);
     expect(find.byTooltip('Ámbar'), findsOneWidget);
+    await openSection('Consultas');
+    expect(find.byType(Slider), findsNWidgets(2));
+    await openSection('Ciclos');
+    expect(find.text('Iniciar ciclos automáticamente'), findsOneWidget);
     expect(
-      find.text('Iniciar automáticamente los ciclos de Codex'),
+      find.textContaining('Para Codex, Claude y Antigravity'),
       findsOneWidget,
     );
-    expect(
-      find.textContaining('En cada horario se actualizan las cuentas.'),
-      findsOneWidget,
-    );
+    await openSection('Terminal');
     expect(find.text('Mantener abierta al finalizar'), findsOneWidget);
     expect(find.textContaining('incluso con Ctrl+C'), findsOneWidget);
     expect(find.textContaining('Si desactivas'), findsNothing);
     expect(find.textContaining('backoff'), findsNothing);
     expect(find.textContaining('app-server'), findsNothing);
+    await openSection('Multi-CLI');
     expect(
       tester
           .widget<TextField>(

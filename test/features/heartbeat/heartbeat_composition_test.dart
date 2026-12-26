@@ -62,11 +62,16 @@ void main() {
       ],
     );
 
+    final scheduler = container.read(heartbeatSchedulerProvider);
+    scheduler.monitorProfiles([profile]);
+    final planned = scheduler.nextProbeAt(profile.id);
+    expect(planned, isNotNull);
     final queued = container
         .read(heartbeatUsageKeepAliveProvider)
         .scheduleIfEligible(profile: profile, snapshot: snapshot);
     expect(queued, isTrue);
-    await container.read(heartbeatSchedulerProvider).waitUntilIdle();
+    await scheduler.waitUntilIdle();
+    expect(scheduler.nextProbeAt(profile.id), planned);
 
     final state = await container
         .read(heartbeatRepositoryProvider)

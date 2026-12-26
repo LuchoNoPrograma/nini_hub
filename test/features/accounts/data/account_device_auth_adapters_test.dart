@@ -60,6 +60,47 @@ void main() {
       expect(logs.last.output, 'El acceso no fue confirmado.');
     },
   );
+
+  test(
+    'activity recorder logs Antigravity CLI login commands and product name',
+    () async {
+      final database = AppDatabase(NativeDatabase.memory());
+      addTearDown(database.close);
+      final recorder = ProcessAccountDeviceAuthActivityRecorder(
+        ProcessRunner(database),
+      );
+      const agyProfile = Profile(
+        id: 'agy-luis',
+        toolKey: 'agy-cli',
+        profileName: 'luis',
+        commandName: 'agy-luis',
+        displayName: 'Luis',
+        profileHome: '/profiles/agy-cli/luis',
+        source: ProfileSource.multiCli,
+        kind: ProfileKind.full,
+        hasAuthFile: false,
+        isAvailable: true,
+        isFavorite: false,
+      );
+
+      await recorder.recordStarted(agyProfile);
+      await recorder.recordCompleted(agyProfile, success: true);
+
+      final logs = await database.select(database.commandLogs).get();
+      expect(logs.map((log) => log.command), [
+        'nini-agents exec agy-cli/luis -- acp --login',
+        'nini-agents exec agy-cli/luis -- acp --login',
+      ]);
+      expect(
+        logs.first.output,
+        'Antigravity CLI inició el flujo oficial de acceso.',
+      );
+      expect(
+        logs.last.output,
+        'Antigravity CLI confirmó la cuenta y guardó la credencial en el perfil.',
+      );
+    },
+  );
 }
 
 final class _FakeSession implements AccountDeviceAuthSession {

@@ -142,7 +142,7 @@ final class DatabaseBootstrap {
   }) async {
     AppDatabase? database;
     try {
-      database = AppDatabase(NativeDatabase(destination));
+      database = AppDatabase(NativeDatabase.createInBackground(destination));
       await database.customSelect('SELECT 1').get();
       await _ensureDestinationOwnership(database);
       return DatabaseBootstrapResult(

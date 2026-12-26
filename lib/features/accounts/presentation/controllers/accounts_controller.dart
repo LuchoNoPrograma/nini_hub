@@ -86,12 +86,17 @@ final class AccountsController extends Notifier<AccountsState> {
         return null;
       }
       try {
-        final existing = await _dependencies.loadAccounts();
-        if (_generation != generation) return null;
-        final account = existing.findById(profile.id);
-        if (account == null) throw AccountNotFoundFailure(profile.id);
         final snapshot = await _dependencies.completeDeviceAuth.confirm(
-          account,
+          Account(
+            profile: profile,
+            metadata: null,
+            costShares: const [],
+            currentCheck: null,
+            currentWindows: const [],
+            lastSuccessfulCheck: null,
+            lastSuccessfulWindows: const [],
+            resetCredits: null,
+          ),
           success: true,
         );
         if (_generation != generation) return null;
@@ -380,6 +385,10 @@ final class AccountsController extends Notifier<AccountsState> {
     UnsupportedProfileToolFailure() =>
       'Esta herramienta todavía no permite vincular una cuenta desde Nini Hub.',
     InvalidProfileNameFailure() => 'El identificador del perfil no es válido.',
+    AccountAuthProviderFailure(:final message)
+        when operation == AccountsOperation.create =>
+      'No se pudo vincular la cuenta: $message Se descartó el perfil '
+          'provisional; puedes reintentar.',
     _ when operation == AccountsOperation.create =>
       'No se pudo vincular la cuenta. Se descartó el perfil provisional; puedes reintentar.',
     AccountNotFoundFailure() => 'La cuenta ya no está disponible.',

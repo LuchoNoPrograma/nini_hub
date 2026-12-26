@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nini_hub/features/settings/application/settings.dart';
 import 'package:nini_hub/features/settings/domain/app_preferences.dart';
+import 'package:nini_hub/features/settings/domain/mcp_sync_gateway.dart';
 import 'package:nini_hub/features/settings/domain/settings_ports.dart';
 import 'package:nini_hub/features/settings/presentation/controllers/settings_controller.dart';
 import 'package:nini_hub/features/settings/presentation/state/settings_state.dart';
@@ -112,6 +113,29 @@ void main() {
     expect(fixture.state.errorMessage, 'No se pudo cargar la configuración.');
     expect(fixture.state.isInitialized, isFalse);
   });
+
+  test(
+    'syncs MCP servers and reports success or recoverable failure',
+    () async {
+      expect(
+        await fixture.controller.syncMcp(profilesRoot: '/custom/root'),
+        isTrue,
+      );
+      expect(fixture.mcpGateway.lastProfilesRoot, '/custom/root');
+      expect(fixture.state.statusMessage, 'Servidores MCP sincronizados.');
+      expect(fixture.state.errorMessage, isNull);
+      expect(fixture.state.isSyncingMcp, isFalse);
+
+      fixture.mcpGateway.failure = const McpSyncFailure();
+      expect(await fixture.controller.syncMcp(), isFalse);
+      expect(fixture.state.failure, isA<McpSyncFailure>());
+      expect(
+        fixture.state.errorMessage,
+        'No se pudieron sincronizar los servidores MCP.',
+      );
+      expect(fixture.state.statusMessage, isNull);
+    },
+  );
 }
 
 final class _Fixture {
@@ -120,6 +144,7 @@ final class _Fixture {
       () => SettingsController(
         loadSettings: LoadSettings(repository: repository, runtime: runtime),
         saveSettings: SaveSettings(repository: repository, runtime: runtime),
+        syncMcpServers: SyncMcpServers(gateway: mcpGateway),
       ),
     );
     container = ProviderContainer();
@@ -128,6 +153,7 @@ final class _Fixture {
 
   final _MemorySettingsRepository repository = _MemorySettingsRepository();
   final _NoopSettingsRuntime runtime = _NoopSettingsRuntime();
+  final _StubMcpSyncGateway mcpGateway = _StubMcpSyncGateway();
   late final NotifierProvider<SettingsController, SettingsState> provider;
   late final ProviderContainer container;
   late final SettingsController controller;
@@ -183,6 +209,21 @@ final class _NoopSettingsRuntime implements SettingsRuntime {
 
   @override
   void syncWeeklyScheduler() {}
+}
+
+final class _StubMcpSyncGateway implements McpSyncGateway {
+  Object? failure;
+  String? lastProfilesRoot;
+
+  @override
+  Future<void> sync({
+    String? profilesRoot,
+    bool globalOnly = false,
+    bool recordActivity = false,
+  }) async {
+    lastProfilesRoot = profilesRoot;
+    if (failure != null) throw failure!;
+  }
 }
 
 AppPreferences _preferences({

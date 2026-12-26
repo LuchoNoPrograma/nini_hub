@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:nini_hub/core/process/process_runner.dart';
@@ -5,6 +6,7 @@ import 'package:nini_hub/features/heartbeat/domain/heartbeat.dart';
 import 'package:nini_hub/features/heartbeat/domain/heartbeat_ports.dart';
 import 'package:nini_hub/features/profiles/domain/profile.dart';
 import 'package:nini_hub/features/profiles/domain/profile_provider.dart';
+import 'package:nini_hub/providers/claude/claude_reported_usage.dart';
 import 'package:path/path.dart' as p;
 
 typedef HeartbeatTemporaryDirectory = String Function();
@@ -12,60 +14,360 @@ typedef HeartbeatTemporaryDirectory = String Function();
 final class ProcessHeartbeatCommandGateway implements HeartbeatCommandGateway {
   ProcessHeartbeatCommandGateway(
     this.runner, {
-    HeartbeatTemporaryDirectory? temporaryDirectory,
-  }) : _temporaryDirectory =
-           temporaryDirectory ?? (() => Directory.systemTemp.path);
+    this.temporaryDirectory,
+    this.agyCleanupRetryDelay = const Duration(milliseconds: 500),
+  });
+
+  static const _agyCleanupTimeout = Duration(seconds: 15);
+  static final _safeConversationIdPattern = RegExp(
+    r'^[A-Za-z0-9][A-Za-z0-9._-]{5,127}$',
+  );
+  static final _cleanupSkippedPattern = RegExp(
+    r'\b(?:skip(?:ped|ping)|deleted\s+0)\b',
+    caseSensitive: false,
+  );
 
   final ProcessRunner runner;
-  final HeartbeatTemporaryDirectory _temporaryDirectory;
+  final HeartbeatTemporaryDirectory? temporaryDirectory;
+  final Duration agyCleanupRetryDelay;
 
   @override
   Future<HeartbeatCommandResult> execute({
     required Profile profile,
     required String prompt,
   }) async {
-    final temporaryDirectory = _temporaryDirectory();
+    Directory? ephemeralDirectory;
+    final String workingDirectory;
+    final configuredTemporaryDirectory = temporaryDirectory;
+    if (configuredTemporaryDirectory != null) {
+      workingDirectory = configuredTemporaryDirectory();
+    } else if (profile.toolKey == 'agy-cli') {
+      ephemeralDirectory = await Directory.systemTemp.createTemp(
+        'nini-hub-heartbeat-',
+      );
+      workingDirectory = ephemeralDirectory.path;
+    } else {
+      workingDirectory = Directory.systemTemp.path;
+    }
     try {
-      final childArguments = [
-        'exec',
-        '--ephemeral',
-        '--ignore-user-config',
-        '--ignore-rules',
-        '--skip-git-repo-check',
-        '--sandbox',
-        'read-only',
-        '--color',
-        'never',
-        '-C',
-        temporaryDirectory,
-        '-c',
-        'model_reasoning_effort="low"',
-        prompt,
-      ];
+      final provider = profileProvider(profile.toolKey);
+      final model = provider.heartbeatModel;
+      if (model == null ||
+          (profile.source == ProfileSource.defaultProfile &&
+              profile.toolKey != 'codex')) {
+        return const HeartbeatCommandResult.failure(
+          'Perfil no compatible con heartbeat.',
+        );
+      }
+      // With a one-year token the answer is the only source of the limits.
+      final reportsUsage =
+          profile.toolKey == 'claude-cli' &&
+          ClaudeReportedUsage.usesLongLivedToken(profile);
+      final childArguments = switch (profile.toolKey) {
+        'claude-cli' => [
+          '--model',
+          model,
+          '--no-session-persistence',
+          '--strict-mcp-config',
+          '--tools',
+          '',
+          '--disable-slash-commands',
+          '--permission-mode',
+          'dontAsk',
+          if (reportsUsage) ...['--output-format', 'stream-json', '--verbose'],
+          '-p',
+          prompt,
+        ],
+        'agy-cli' => [
+          '--no-server',
+          '--model',
+          model,
+          '--disable-slash-commands',
+          '--output-format',
+          'json',
+          '--settings',
+          '{"permissions":{"deny":["read_file(*)","write_file(*)","read_url(*)","execute_url(*)","command(*)","unsandboxed(*)","mcp(*)"]}}',
+          '-p',
+          prompt,
+        ],
+        'codex' => [
+          'exec',
+          '--model',
+          model,
+          '--ephemeral',
+          '--ignore-user-config',
+          '--ignore-rules',
+          '--skip-git-repo-check',
+          '--sandbox',
+          'read-only',
+          '--color',
+          'never',
+          '-C',
+          workingDirectory,
+          '-c',
+          'model_reasoning_effort="low"',
+          prompt,
+        ],
+        _ => throw StateError('Herramienta no compatible con heartbeat.'),
+      };
       final launch = _buildLaunch(profile, childArguments);
       final result = await runner.run(
         executable: launch.executable,
         arguments: launch.arguments,
         summary: 'Iniciar ventana de ${profile.displayName}',
         profileId: profile.id,
-        workingDirectory: temporaryDirectory,
+        workingDirectory: workingDirectory,
         environment: launch.environment,
         timeout: const Duration(seconds: 90),
       );
+      if (profile.toolKey == 'agy-cli') {
+        return await _handleAgyResult(
+          profile: profile,
+          provider: provider,
+          result: result,
+          temporaryDirectory: workingDirectory,
+        );
+      }
+      var answer = result.stdout;
+      if (reportsUsage) {
+        ClaudeReportedUsage.saveFromStream(
+          profile,
+          result.stdout,
+          DateTime.now(),
+        );
+        answer = ClaudeReportedUsage.resultText(result.stdout) ?? '';
+      }
+      if (result.succeeded && answer.trim() != 'OK') {
+        return HeartbeatCommandResult.failure(
+          '${provider.productName} no devolvió la confirmación esperada del heartbeat.',
+        );
+      }
       if (result.succeeded) {
         return const HeartbeatCommandResult.success();
       }
       final stderr = result.stderr.trim();
       return HeartbeatCommandResult.failure(
         stderr.isEmpty
-            ? 'Codex terminó con código ${result.exitCode}.'
+            ? '${provider.productName} terminó con código ${result.exitCode}.'
             : ProcessRunner.sanitizeOutput(stderr),
       );
     } catch (error) {
       return HeartbeatCommandResult.failure(
         ProcessRunner.sanitizeOutput(error.toString()),
       );
+    } finally {
+      if (ephemeralDirectory != null) {
+        try {
+          await ephemeralDirectory.delete(recursive: true);
+        } catch (_) {
+          // Best-effort cleanup of the ephemeral working directory.
+        }
+      }
     }
+  }
+
+  Future<HeartbeatCommandResult> _handleAgyResult({
+    required Profile profile,
+    required ProfileProvider provider,
+    required SafeProcessResult result,
+    required String temporaryDirectory,
+  }) async {
+    final parsed = _extractAgyOutput(result.stdout);
+    final payload = parsed.payload;
+    final conversationId = parsed.conversationId;
+    if (conversationId != null) {
+      await _cleanupAgyConversation(
+        profile: profile,
+        conversationId: conversationId,
+        temporaryDirectory: temporaryDirectory,
+      );
+    } else {
+      await _recordAgyCleanupFailure(
+        profile: profile,
+        message: result.timedOut
+            ? 'No se pudo limpiar la conversación de heartbeat porque Antigravity CLI excedió el tiempo de espera antes de informar conversation_id.'
+            : 'No se pudo limpiar la conversación de heartbeat porque Antigravity CLI no devolvió un conversation_id válido.',
+      );
+    }
+
+    final payloadError = _nonEmptyString(payload?['error']);
+    if (!result.succeeded) {
+      if (result.timedOut) {
+        return HeartbeatCommandResult.failure(
+          '${provider.productName} excedió el tiempo de espera del heartbeat.',
+        );
+      }
+      final stderr = result.stderr.trim();
+      if (stderr.isNotEmpty) {
+        return HeartbeatCommandResult.failure(
+          ProcessRunner.sanitizeOutput(stderr),
+        );
+      }
+      if (payloadError != null) {
+        return HeartbeatCommandResult.failure(
+          ProcessRunner.sanitizeOutput(payloadError),
+        );
+      }
+      return HeartbeatCommandResult.failure(
+        '${provider.productName} terminó con código ${result.exitCode}.',
+      );
+    }
+
+    final status = _nonEmptyString(payload?['status']);
+    final response = payload?['response'];
+    if (status == 'SUCCESS' && response is String && response.trim() == 'OK') {
+      return const HeartbeatCommandResult.success();
+    }
+    if (status != null && status != 'SUCCESS' && payloadError != null) {
+      return HeartbeatCommandResult.failure(
+        ProcessRunner.sanitizeOutput(payloadError),
+      );
+    }
+    return HeartbeatCommandResult.failure(
+      '${provider.productName} no devolvió la confirmación esperada del heartbeat.',
+    );
+  }
+
+  Future<void> _cleanupAgyConversation({
+    required Profile profile,
+    required String conversationId,
+    required String temporaryDirectory,
+  }) async {
+    String? lastFailure;
+    for (var attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0 && agyCleanupRetryDelay > Duration.zero) {
+        await Future<void>.delayed(agyCleanupRetryDelay);
+      }
+      try {
+        final cleanupLaunch = _buildLaunch(profile, [
+          'conversations',
+          'clean',
+          '--yes',
+          conversationId,
+        ]);
+        final cleanupResult = await runner.run(
+          executable: cleanupLaunch.executable,
+          arguments: cleanupLaunch.arguments,
+          summary:
+              'Limpiar conversación de heartbeat de ${profile.displayName}',
+          profileId: profile.id,
+          workingDirectory: temporaryDirectory,
+          environment: cleanupLaunch.environment,
+          timeout: _agyCleanupTimeout,
+          recordActivity: false,
+        );
+        if (!_cleanupDidNotDelete(cleanupResult)) return;
+        lastFailure = _describeCleanupFailure(conversationId, cleanupResult);
+      } catch (error) {
+        lastFailure =
+            'No se pudo limpiar la conversación de heartbeat '
+            '$conversationId: ${ProcessRunner.sanitizeOutput(error.toString())}';
+      }
+    }
+    if (lastFailure != null) {
+      await _recordAgyCleanupFailure(profile: profile, message: lastFailure);
+    }
+  }
+
+  Future<void> _recordAgyCleanupFailure({
+    required Profile profile,
+    required String message,
+  }) async {
+    try {
+      await runner.addInternalLog(
+        summary: 'Limpiar conversación de heartbeat de ${profile.displayName}',
+        status: 'error',
+        output: ProcessRunner.sanitizeOutput(message),
+        profileId: profile.id,
+        command: 'agy conversations clean --yes',
+      );
+    } catch (_) {
+      // Best-effort diagnostics must never turn a completed heartbeat into a failure.
+    }
+  }
+
+  static bool _cleanupDidNotDelete(SafeProcessResult result) =>
+      !result.succeeded || _cleanupSkippedPattern.hasMatch(result.stdout);
+
+  static String _describeCleanupFailure(
+    String conversationId,
+    SafeProcessResult result,
+  ) {
+    if (result.timedOut) {
+      return 'La limpieza de la conversación de heartbeat $conversationId excedió el tiempo de espera.';
+    }
+    final detail = result.combinedOutput;
+    if (detail.isNotEmpty) {
+      return 'No se pudo limpiar la conversación de heartbeat '
+          '$conversationId (código ${result.exitCode}): '
+          '${ProcessRunner.sanitizeOutput(detail)}';
+    }
+    return 'No se pudo limpiar la conversación de heartbeat '
+        '$conversationId (código ${result.exitCode}).';
+  }
+
+  static ({Map<String, dynamic>? payload, String? conversationId})
+  _extractAgyOutput(String output) {
+    final direct = _tryDecodeJsonMap(output.trim());
+    if (direct != null) {
+      return (
+        payload: direct,
+        conversationId: _validConversationId(direct['conversation_id']),
+      );
+    }
+
+    Map<String, dynamic>? payload;
+    String? conversationId;
+    for (final line in output.split(RegExp(r'\r?\n'))) {
+      final map = _tryDecodeJsonMap(line.trim());
+      if (map == null) continue;
+      conversationId ??= _validConversationId(map['conversation_id']);
+      if (map.containsKey('status') ||
+          map.containsKey('response') ||
+          map.containsKey('error')) {
+        payload = map;
+      } else {
+        payload ??= map;
+      }
+    }
+    if (payload != null || conversationId != null) {
+      return (payload: payload, conversationId: conversationId);
+    }
+
+    final start = output.indexOf('{');
+    final end = output.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      final sliced = _tryDecodeJsonMap(output.substring(start, end + 1));
+      if (sliced != null) {
+        return (
+          payload: sliced,
+          conversationId: _validConversationId(sliced['conversation_id']),
+        );
+      }
+    }
+    return (payload: null, conversationId: null);
+  }
+
+  static Map<String, dynamic>? _tryDecodeJsonMap(String candidate) {
+    if (!candidate.startsWith('{') || !candidate.endsWith('}')) return null;
+    try {
+      final decoded = jsonDecode(candidate);
+      return decoded is Map ? Map<String, dynamic>.from(decoded) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String? _validConversationId(Object? value) {
+    final id = _nonEmptyString(value);
+    if (id == null || !_safeConversationIdPattern.hasMatch(id)) return null;
+    return id;
+  }
+
+  static String? _nonEmptyString(Object? value) {
+    if (value is! String) return null;
+    final trimmed = value.trim();
+    return trimmed.isEmpty ? null : trimmed;
   }
 
   static _HeartbeatProcessLaunch _buildLaunch(

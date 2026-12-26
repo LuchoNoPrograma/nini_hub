@@ -76,6 +76,12 @@ void main() {
       expect(profile.displayName, 'Mi cuenta');
       expect(profile.hasAuthFile, isTrue);
       expect(
+        runner.calls.where(
+          (c) => c.arguments[1] == 'list' || c.arguments[1] == 'tools',
+        ),
+        isEmpty,
+      );
+      expect(
         (await database.select(database.cliProfiles).get())
             .where((p) => p.profileName == 'team')
             .length,

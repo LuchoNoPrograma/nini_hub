@@ -1,5 +1,6 @@
 import 'package:nini_hub/core/process/process_runner.dart';
 import 'package:nini_hub/features/profiles/domain/profile.dart';
+import 'package:nini_hub/features/profiles/domain/profile_provider.dart';
 import 'package:nini_hub/features/usage/domain/usage.dart';
 import 'package:nini_hub/features/usage/domain/usage_ports.dart';
 
@@ -21,9 +22,12 @@ final class ProcessUsageActivityRecorder
         '${snapshot.windows.length} ventanas y '
             '${snapshot.dailyUsage.length} días de uso.',
     profileId: profile.id,
-    command: profile.toolKey == 'claude-cli'
-        ? 'GET api.anthropic.com/api/oauth/usage'
-        : 'codex app-server metadata',
+    command: switch (profile.toolKey) {
+      'claude-cli' => 'GET api.anthropic.com/api/oauth/usage',
+      'agy-cli' =>
+        'nini-agents exec ${profileProvider(profile.toolKey).profileSpec(profile.profileName)} -- -p /usage --output-format json',
+      _ => 'codex app-server metadata',
+    },
   );
 
   @override
@@ -31,8 +35,11 @@ final class ProcessUsageActivityRecorder
     required Profile profile,
     required ResetCreditOutcome? outcome,
     String? errorMessage,
+    bool automatic = false,
   }) => runner.addInternalLog(
-    summary: 'Usar reset de ${profile.displayName}',
+    summary: automatic
+        ? 'Usar reset por vencer de ${profile.displayName}'
+        : 'Usar reset de ${profile.displayName}',
     status: outcome == null ? 'error' : 'success',
     output: switch (outcome) {
       null => errorMessage ?? 'No se pudo usar el reset.',

@@ -8,6 +8,21 @@ enum AccountDeviceAuthProgress {
   usageRefreshed,
 }
 
+/// The provider CLI rejected or could not finish the sign-in. [message] is
+/// already user-facing and free of credentials or links.
+final class AccountAuthProviderFailure implements Exception {
+  const AccountAuthProviderFailure(this.message, {this.code, this.actionUrl});
+
+  final String message;
+  final String? code;
+
+  /// Provider page the user must visit to resolve the failure.
+  final String? actionUrl;
+
+  @override
+  String toString() => message;
+}
+
 final class AccountNotFoundFailure implements Exception {
   const AccountNotFoundFailure(this.profileId);
 

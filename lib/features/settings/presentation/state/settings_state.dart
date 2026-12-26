@@ -1,6 +1,6 @@
 import 'package:nini_hub/features/settings/domain/app_preferences.dart';
 
-enum SettingsOperation { load, save }
+enum SettingsOperation { load, save, syncMcp }
 
 final class SettingsState {
   const SettingsState({
@@ -8,6 +8,7 @@ final class SettingsState {
     this.isInitialized = false,
     this.operation,
     this.errorMessage,
+    this.statusMessage,
     this.failure,
   });
 
@@ -17,6 +18,7 @@ final class SettingsState {
   final bool isInitialized;
   final SettingsOperation? operation;
   final String? errorMessage;
+  final String? statusMessage;
   final Object? failure;
 
   bool get isBusy => operation != null;
@@ -25,11 +27,14 @@ final class SettingsState {
 
   bool get isSaving => operation == SettingsOperation.save;
 
+  bool get isSyncingMcp => operation == SettingsOperation.syncMcp;
+
   SettingsState copyWith({
     AppPreferences? preferences,
     bool? isInitialized,
     Object? operation = _unset,
     Object? errorMessage = _unset,
+    Object? statusMessage = _unset,
     Object? failure = _unset,
   }) => SettingsState(
     preferences: preferences ?? this.preferences,
@@ -40,6 +45,9 @@ final class SettingsState {
     errorMessage: identical(errorMessage, _unset)
         ? this.errorMessage
         : errorMessage as String?,
+    statusMessage: identical(statusMessage, _unset)
+        ? this.statusMessage
+        : statusMessage as String?,
     failure: identical(failure, _unset) ? this.failure : failure,
   );
 }

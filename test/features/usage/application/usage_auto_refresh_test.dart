@@ -45,6 +45,10 @@ void main() {
     'one read at reset + 1 minute updates all windows and publishes once',
     () async {
       final f = _Fixture();
+      f.service.observe(
+        'a',
+        _snapshot(f.reset.subtract(const Duration(minutes: 5)), f.reset),
+      );
       await f.service.refreshDue();
       expect(f.reads, 0);
       f.now = f.reset.add(const Duration(minutes: 1));
@@ -140,26 +144,38 @@ void main() {
     expect(f.service.nextAt, f.now.add(const Duration(minutes: 15)));
     f.now = f.service.nextAt!;
     f.service.observe('a', f.result());
-    expect(f.service.nextAt, f.now.add(const Duration(hours: 5, minutes: 1)));
-  });
-
-  test('a provider with a refresh interval rereads stale usage', () async {
-    final f = _Fixture(profile: _claudeProfile);
-    final observed = f.reset.subtract(const Duration(hours: 2));
-    expect(f.service.nextAt, observed.add(const Duration(minutes: 15)));
-    f.now = observed.add(const Duration(minutes: 15));
-    await f.service.refreshDue();
-    expect(f.reads, 1);
     expect(f.service.nextAt, f.now.add(const Duration(minutes: 15)));
   });
 
-  test('a provider without a refresh interval waits for the reset', () {
+  for (final tool in ['codex', 'claude-cli', 'agy-cli']) {
+    test(
+      '$tool reads usage every 15 minutes and never earlier for a stable quota',
+      () async {
+        final f = _Fixture(profile: _meteredProfile(tool));
+        final observed = f.reset.subtract(const Duration(hours: 2));
+        expect(f.service.nextAt, observed.add(const Duration(minutes: 15)));
+        f.now = observed.add(const Duration(minutes: 14, seconds: 59));
+        await f.service.refreshDue();
+        expect(f.reads, 0);
+        f.now = observed.add(const Duration(minutes: 15));
+        await f.service.refreshDue();
+        expect(f.reads, 1);
+        expect(f.service.nextAt, f.now.add(const Duration(minutes: 15)));
+      },
+    );
+  }
+
+  test('Codex checks an imminent reset before the next periodic read', () {
     final f = _Fixture();
-    expect(f.service.nextAt, f.reset.add(const Duration(minutes: 1)));
+    f.service.observe(
+      'a',
+      _snapshot(f.now, f.reset.add(const Duration(minutes: 6))),
+    );
+    expect(f.service.nextAt, f.reset.add(const Duration(minutes: 7)));
   });
 
   test('a rate limited read backs off instead of pausing for good', () {
-    final f = _Fixture(profile: _claudeProfile);
+    final f = _Fixture(profile: _meteredProfile('claude-cli'));
     f.now = f.reset.subtract(const Duration(hours: 1));
     f.service.observe(
       'a',
@@ -174,7 +190,7 @@ void main() {
   });
 
   test('an ended session stops the stale rereads until a new read', () {
-    final f = _Fixture(profile: _claudeProfile);
+    final f = _Fixture(profile: _meteredProfile('claude-cli'));
     f.service.observe(
       'a',
       UsageSnapshot(
@@ -212,7 +228,7 @@ void main() {
     expect(f.service.nextAt, f.now.add(const Duration(minutes: 2)));
     f.now = f.service.nextAt!;
     f.service.observe('a', f.result());
-    expect(f.service.nextAt, f.now.add(const Duration(hours: 5, minutes: 1)));
+    expect(f.service.nextAt, f.now.add(const Duration(minutes: 15)));
   });
 
   test('a failed first read retries even without known quota windows', () {
@@ -246,21 +262,16 @@ void main() {
   });
 
   test(
-    'weekly exhaustion waits for weekly reset even after several short resets',
+    'weekly exhaustion ignores a short reset and checks the imminent weekly reset',
     () async {
-      final f = _Fixture();
-      final weeklyReset = f.reset.add(const Duration(days: 2));
+      final f = _Fixture(seed: false);
+      final weeklyReset = f.reset.add(const Duration(minutes: 10));
       f.service.replaceAccounts([
         _account(
-          _snapshot(
-            f.reset.subtract(const Duration(hours: 1)),
-            f.reset,
-            weeklyUsed: 100,
-            weeklyReset: weeklyReset,
-          ),
+          _snapshot(f.now, f.reset, weeklyUsed: 100, weeklyReset: weeklyReset),
         ),
       ]);
-      f.now = f.reset.add(const Duration(days: 1));
+      f.now = f.reset.add(const Duration(minutes: 1));
       await f.service.refreshDue();
       expect(f.reads, 0);
       expect(f.service.nextAt, weeklyReset.add(const Duration(minutes: 1)));
@@ -270,14 +281,14 @@ void main() {
     },
   );
 
-  test('unknown weekly reset uses hourly reads', () async {
+  test('unknown weekly reset keeps periodic quota reads', () async {
     final f = _Fixture(seed: false);
     f.service.replaceAccounts([
       _account(
         _snapshot(f.now, f.reset, weeklyUsed: 100, unknownWeeklyReset: true),
       ),
     ]);
-    expect(f.service.nextAt, f.now.add(const Duration(hours: 1)));
+    expect(f.service.nextAt, f.now.add(const Duration(minutes: 15)));
   });
 
   test(
@@ -305,7 +316,7 @@ void main() {
           windows: f.result().windows,
         ),
       );
-      expect(f.service.nextAt, f.now.add(const Duration(hours: 5, minutes: 1)));
+      expect(f.service.nextAt, f.now.add(const Duration(minutes: 15)));
     },
   );
 
@@ -353,7 +364,7 @@ void main() {
       f.service.observe('a', fresh);
       f.seed();
       expect(f.service.recentSnapshot('a'), same(fresh));
-      expect(f.service.nextAt, f.now.add(const Duration(hours: 5, minutes: 1)));
+      expect(f.service.nextAt, f.now.add(const Duration(minutes: 15)));
     },
   );
 
@@ -433,9 +444,9 @@ const _profile = Profile(
   isFavorite: false,
 );
 
-const _claudeProfile = Profile(
+Profile _meteredProfile(String tool) => Profile(
   id: 'a',
-  toolKey: 'claude-cli',
+  toolKey: tool,
   profileName: 'a',
   displayName: 'A',
   profileHome: '/synthetic/a',
@@ -495,6 +506,9 @@ UsageSnapshot _snapshot(
 final class _Profiles implements ProfileRepository {
   Profile? profile = _profile;
   int lookups = 0;
+  @override
+  Future<List<Profile>> listAll() async => [?profile];
+
   @override
   Future<Profile?> findById(String id) async {
     lookups++;
