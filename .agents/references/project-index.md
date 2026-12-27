@@ -91,6 +91,9 @@ concretas. No trasladar reglas o queries hacia ese archivo.
 - `DiscoverProfiles` devuelve snapshot estable.
 - Create/Rename/Delete ejecutan primero el lifecycle JSON de Nini Agents,
   actualizan solo la identidad SQLite necesaria y despues redescubren.
+- Delete admite perfiles administrados desactivados. Si el motor informa
+  `profile_not_found` sin efectos, confirma la ausencia con `status` antes de
+  eliminar el registro local; una lectura fallida conserva los datos.
 - Un fallo posterior al efecto externo usa `ProfileMutationAppliedFailure`; no
   simular rollback que el motor no garantiza.
 - `partially_applied` provoca `status`, reconciliacion SQLite y una lectura
