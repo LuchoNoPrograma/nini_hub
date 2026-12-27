@@ -304,6 +304,49 @@ commands = ["export MULTICLI_HOME='/home/nini/Perfiles X'", "$target launch code
     );
   });
 
+  test('Windows opens Warp tabs with PowerShell commands', () {
+    expect(
+      ProcessRunner.buildWarpTabConfig(
+        target: 'nini-agents',
+        arguments: ['launch', 'codex/ari', '--', '-c', "it's []"],
+        workingDirectory: r'C:\Mis cosas',
+        environment: {'MULTICLI_HOME': r'C:\Users\nini\Perfiles'},
+        isWindows: true,
+      ),
+      r'''
+name = "Nini Hub"
+[[panes]]
+id = "agent"
+type = "terminal"
+shell = "powershell"
+directory = "C:\\Mis cosas"
+commands = ["$env:MULTICLI_HOME='C:\\Users\\nini\\Perfiles'", "nini-agents launch codex/ari -- -c 'it''s []'"]
+''',
+    );
+    expect(
+      ProcessRunner.buildWarpTabConfig(
+        target: r'C:\Program Files\a.exe',
+        arguments: ['a,b'],
+        isWindows: true,
+      ),
+      contains(r"& 'C:\\Program Files\\a.exe' 'a,b'"),
+    );
+    expect(
+      ProcessRunner.warpTabConfigsDirectory({
+        'APPDATA': r'C:\Datos',
+      }, isWindows: true),
+      r'C:\Datos\warp\WarpOss\data\tab_configs',
+    );
+    expect(
+      ProcessRunner.parseWarpRegistryCommand(
+        '    (Predeterminado)    REG_SZ    '
+        r'"C:\Apps\Warp Nini\warp-oss.exe" "%0"',
+      ),
+      r'C:\Apps\Warp Nini\warp-oss.exe',
+    );
+    expect(ProcessRunner.parseWarpRegistryCommand('ERROR'), isNull);
+  });
+
   test('Linux terminal discovery recognizes Hyper and gsettings values', () {
     expect(
       ProcessRunner.identifyTerminal('/home/nini/.local/bin/hyper-cwd'),

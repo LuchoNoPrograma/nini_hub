@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:drift/drift.dart';
 import 'package:nini_hub/core/database/app_database.dart';
+import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
 typedef ProcessTreeTerminator = Future<void> Function(int pid);
@@ -413,6 +414,24 @@ Write-Host "`nLa sesión terminó (código $sessionExitCode). La terminal seguir
         return;
       }
     } else if (Platform.isWindows) {
+      final warp = await _findWindowsWarp();
+      if (warp != null) {
+        await _startInWarp(
+          warp: warp,
+          // The bare name lets Warp Nini recognize the account.
+          target: p.isWithin(p.join(_homeDirectory() ?? '', '.local'), target)
+              ? executable
+              : target,
+          arguments: arguments,
+          summary: summary,
+          profileId: profileId,
+          workingDirectory: launchDirectory,
+          commandEnvironment: environment,
+          processEnvironment: terminalEnvironment,
+          keepOpenAfterExit: keepOpenAfterExit,
+        );
+        return;
+      }
       final terminal = findExecutable('wt');
       if (terminal != null) {
         await startDetached(
@@ -465,6 +484,7 @@ Write-Host "`nLa sesión terminó (código $sessionExitCode). La terminal seguir
         workingDirectory: workingDirectory,
         environment: commandEnvironment,
         keepOpenAfterExit: keepOpenAfterExit,
+        isWindows: Platform.isWindows,
       ),
       flush: true,
     );
@@ -488,10 +508,39 @@ Write-Host "`nLa sesión terminó (código $sessionExitCode). La terminal seguir
     unawaited(_activateWarpWindow());
   }
 
+  static String? _homeDirectory() =>
+      Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'];
+
+  /// Warp registers its link handler on every start, so the registry tells
+  /// where it is installed.
+  static Future<String?> _findWindowsWarp() async {
+    try {
+      final result = await Process.run('reg', [
+        'query',
+        r'HKCU\Software\Classes\warposs\shell\open\command',
+        '/ve',
+      ]);
+      if (result.exitCode != 0) return null;
+      final path = parseWarpRegistryCommand(result.stdout.toString());
+      return path != null && File(path).existsSync() ? path : null;
+    } on ProcessException {
+      return null;
+    }
+  }
+
+  static String? parseWarpRegistryCommand(String output) =>
+      RegExp(r'REG_SZ\s+"([^"]+\.exe)"').firstMatch(output)?[1];
+
   static const _warpTabConfigPrefix = 'nini-hub-launch-';
   static const _warpTabConfigLifetime = Duration(seconds: 45);
 
-  static String warpTabConfigsDirectory(Map<String, String> environment) {
+  static String warpTabConfigsDirectory(
+    Map<String, String> environment, {
+    bool? isWindows,
+  }) {
+    if (isWindows ?? Platform.isWindows) {
+      return '${environment['APPDATA']}\\warp\\WarpOss\\data\\tab_configs';
+    }
     final dataHome = environment['XDG_DATA_HOME'];
     final base = dataHome != null && dataHome.startsWith('/')
         ? dataHome
@@ -507,19 +556,31 @@ Write-Host "`nLa sesión terminó (código $sessionExitCode). La terminal seguir
     String? workingDirectory,
     Map<String, String>? environment,
     bool keepOpenAfterExit = true,
+    bool isWindows = false,
   }) {
-    String quote(String value) =>
-        RegExp(r'^[A-Za-z0-9_@%+=:,./-]+$').hasMatch(value)
-        ? value
+    // On Windows the tab always runs PowerShell, where `,` and `@` are syntax.
+    final plain = isWindows
+        ? RegExp(r'^[A-Za-z0-9_%+=:./\\-]+$')
+        : RegExp(r'^[A-Za-z0-9_@%+=:,./-]+$');
+    String literal(String value) => isWindows
+        ? "'${value.replaceAll("'", "''")}'"
         : "'${value.replaceAll("'", r"'\''")}'";
+    String quote(String value) =>
+        plain.hasMatch(value) ? value : literal(value);
     // JSON and TOML basic strings share the same escapes.
-    final command = [target, ...arguments].map(quote).join(' ');
+    final command = [
+      // PowerShell needs the call operator to run a quoted path.
+      if (isWindows && !plain.hasMatch(target)) '&',
+      ...[target, ...arguments].map(quote),
+    ].join(' ');
     final commands = [
       // Exported on its own line: Warp Nini identifies the account only when
       // the launcher is the first word of the command.
       for (final entry in (environment ?? const <String, String>{}).entries)
         if (!entry.key.contains('HYPER'))
-          'export ${entry.key}=${quote(entry.value)}',
+          isWindows
+              ? '\$env:${entry.key}=${literal(entry.value)}'
+              : 'export ${entry.key}=${quote(entry.value)}',
       keepOpenAfterExit ? command : '$command ; exit',
     ];
     return [
@@ -527,6 +588,7 @@ Write-Host "`nLa sesión terminó (código $sessionExitCode). La terminal seguir
       '[[panes]]',
       'id = "agent"',
       'type = "terminal"',
+      if (isWindows) 'shell = "powershell"',
       if (workingDirectory != null)
         'directory = ${jsonEncode(workingDirectory)}',
       'commands = [${commands.map(jsonEncode).join(', ')}]',
