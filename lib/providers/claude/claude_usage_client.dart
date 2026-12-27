@@ -31,6 +31,12 @@ final class ClaudeSessionRenewalResult {
 typedef ClaudeSessionRenewal =
     Future<ClaudeSessionRenewalResult> Function(Profile profile);
 
+/// Asks Claude Code for one minimal answer, which reports and saves the current
+/// limits of a profile on a one-year token. It spends a little quota.
+///
+/// Returns null when the limits were saved, or a short sanitized reason.
+typedef ClaudeLimitsRequest = Future<String?> Function(Profile profile);
+
 typedef ClaudeHttpGet =
     Future<ClaudeHttpResponse> Function(
       Uri uri,
@@ -50,6 +56,7 @@ class ClaudeUsageClient {
     this.timeout = const Duration(seconds: 15),
     this.httpGet,
     this.renewSession,
+    this.requestLimits,
     this.now,
   });
 
@@ -57,6 +64,10 @@ class ClaudeUsageClient {
   final Duration timeout;
   final ClaudeHttpGet? httpGet;
   final ClaudeSessionRenewal? renewSession;
+
+  /// Only set for reads the user asked for; without it a one-year token shows
+  /// the last reported limits and spends nothing.
+  final ClaudeLimitsRequest? requestLimits;
   final DateTime Function()? now;
 
   static const primaryMinutes = 300;
@@ -97,7 +108,8 @@ class ClaudeUsageClient {
     // A one-year token cannot read `/api/oauth/usage`, and the stored login is
     // not the credential in use: show what Claude Code itself last reported.
     if (ClaudeReportedUsage.usesLongLivedToken(profile)) {
-      return _reportedUsage(profile, started);
+      final requestFailure = await requestLimits?.call(profile);
+      return _reportedUsage(profile, started, requestFailure);
     }
 
     var credentials = _readCredentials(profile);
@@ -215,8 +227,13 @@ class ClaudeUsageClient {
   }
 
   /// Reads the limits that the Claude Code status line saved for [profile].
-  /// It never contacts Claude and never reads the token.
-  UsageSnapshot _reportedUsage(Profile profile, DateTime started) {
+  /// It never contacts Claude and never reads the token. [requestFailure] says
+  /// why a requested update did not bring newer limits.
+  UsageSnapshot _reportedUsage(
+    Profile profile,
+    DateTime started,
+    String? requestFailure,
+  ) {
     final root = ClaudeReportedUsage.configRoot(profile);
     Map<String, dynamic> read(String name) {
       try {
@@ -269,7 +286,10 @@ class ClaudeUsageClient {
       planType: _readCredentials(profile)?.subscriptionType,
       accountEmail: email is String && email.isNotEmpty ? email : null,
       errorCode: UsageSnapshot.longLivedTokenCode,
-      errorMessage: windows.isEmpty || observedAt == null
+      errorMessage: requestFailure != null
+          ? 'No se actualizó: $requestFailure'
+                '${windows.isEmpty || observedAt == null ? '' : ' · consumo del ${_shortDateTime(observedAt)}'}'
+          : windows.isEmpty || observedAt == null
           ? 'Token de un año · usa Claude para ver el consumo'
           : restarted
           ? 'Token de un año · ventana reiniciada, sin uso nuevo visto'

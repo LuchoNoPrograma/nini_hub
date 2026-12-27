@@ -43,8 +43,9 @@ abstract final class ClaudeReportedUsage {
     return null;
   }
 
-  /// Saves the last limits in stream-json [output]. Best effort.
-  static void saveFromStream(Profile profile, String output, DateTime now) {
+  /// Saves the last limits in stream-json [output]. Best effort: returns
+  /// whether there were limits and they were saved.
+  static bool saveFromStream(Profile profile, String output, DateTime now) {
     Map<String, Object>? latest;
     for (final event in _events(output)) {
       if (event['type'] != 'rate_limit_event') continue;
@@ -63,7 +64,7 @@ abstract final class ClaudeReportedUsage {
       }
       if (found.isNotEmpty) latest = found;
     }
-    if (latest == null) return;
+    if (latest == null) return false;
     final target = p.join(configRoot(profile), fileName);
     final temporary = File('$target.hub-$pid');
     try {
@@ -75,8 +76,10 @@ abstract final class ClaudeReportedUsage {
           }),
         )
         ..renameSync(target);
+      return true;
     } on FileSystemException {
       // The next answer reports the limits again.
+      return false;
     }
   }
 

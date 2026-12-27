@@ -64,20 +64,11 @@ final class ProcessHeartbeatCommandGateway implements HeartbeatCommandGateway {
           profile.toolKey == 'claude-cli' &&
           ClaudeReportedUsage.usesLongLivedToken(profile);
       final childArguments = switch (profile.toolKey) {
-        'claude-cli' => [
-          '--model',
-          model,
-          '--no-session-persistence',
-          '--strict-mcp-config',
-          '--tools',
-          '',
-          '--disable-slash-commands',
-          '--permission-mode',
-          'dontAsk',
-          if (reportsUsage) ...['--output-format', 'stream-json', '--verbose'],
-          '-p',
-          prompt,
-        ],
+        'claude-cli' => _claudeArguments(
+          model: model,
+          prompt: prompt,
+          reportsUsage: reportsUsage,
+        ),
         'agy-cli' => [
           '--no-server',
           '--model',
@@ -165,6 +156,74 @@ final class ProcessHeartbeatCommandGateway implements HeartbeatCommandGateway {
       }
     }
   }
+
+  /// Sends one minimal prompt to a Claude profile on a one-year token, only to
+  /// save the limits that come with the answer.
+  ///
+  /// Returns null when they were saved, or a short sanitized reason.
+  Future<String?> requestClaudeLimits(Profile profile) async {
+    try {
+      final model = profileProvider(profile.toolKey).heartbeatModel;
+      if (profile.toolKey != 'claude-cli' ||
+          model == null ||
+          profile.source == ProfileSource.defaultProfile) {
+        return 'perfil no compatible';
+      }
+      final launch = _buildLaunch(
+        profile,
+        _claudeArguments(
+          model: model,
+          prompt: 'Responde exactamente OK.',
+          reportsUsage: true,
+        ),
+      );
+      final result = await runner.run(
+        executable: launch.executable,
+        arguments: launch.arguments,
+        summary: 'Consultar límites de ${profile.displayName}',
+        profileId: profile.id,
+        workingDirectory:
+            temporaryDirectory?.call() ?? Directory.systemTemp.path,
+        environment: launch.environment,
+        timeout: const Duration(seconds: 60),
+      );
+      // An exhausted account answers with an error that still has its limits.
+      if (ClaudeReportedUsage.saveFromStream(
+        profile,
+        result.stdout,
+        DateTime.now(),
+      )) {
+        return null;
+      }
+      if (result.timedOut) return 'Claude no respondió a tiempo';
+      if (!result.succeeded) {
+        return 'Claude Code terminó con código ${result.exitCode}';
+      }
+      return 'Claude no informó los límites';
+    } catch (_) {
+      // Activity keeps the diagnostic of the process.
+      return 'no se pudo ejecutar Claude Code';
+    }
+  }
+
+  static List<String> _claudeArguments({
+    required String model,
+    required String prompt,
+    required bool reportsUsage,
+  }) => [
+    '--model',
+    model,
+    '--no-session-persistence',
+    '--strict-mcp-config',
+    '--tools',
+    '',
+    '--disable-slash-commands',
+    '--permission-mode',
+    'dontAsk',
+    if (reportsUsage) ...['--output-format', 'stream-json', '--verbose'],
+    '-p',
+    prompt,
+  ];
 
   Future<HeartbeatCommandResult> _handleAgyResult({
     required Profile profile,

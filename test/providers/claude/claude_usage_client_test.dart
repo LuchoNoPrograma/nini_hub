@@ -174,6 +174,61 @@ void main() {
     expect(requests, 0);
   });
 
+  test('a requested read of a one-year token brings newer limits', () async {
+    File(p.join(home.path, '.oauth-token')).writeAsStringSync('secret-year');
+    Directory(p.join(home.path, '.runtime')).createSync();
+    int seconds(DateTime value) => value.millisecondsSinceEpoch ~/ 1000;
+    void report(int used) =>
+        File(
+          p.join(home.path, '.runtime', 'status-line-usage.json'),
+        ).writeAsStringSync(
+          jsonEncode({
+            'observed_at': seconds(_now),
+            'five_hour': {
+              'used_percentage': used,
+              'resets_at': seconds(_now) + 60,
+            },
+          }),
+        );
+    report(6);
+    String? failure;
+    final requested = ClaudeUsageClient(
+      now: () => _now,
+      requestLimits: (_) async {
+        if (failure == null) report(13);
+        return failure;
+      },
+    );
+
+    final updated = await requested.refresh(profile);
+    expect(updated.windows.single.usedPercent, 13);
+    expect(updated.errorMessage, startsWith('Token de un año · consumo del'));
+
+    failure = 'Claude no respondió a tiempo';
+    final stale = await requested.refresh(profile);
+    expect(stale.windows.single.usedPercent, 13);
+    expect(stale.errorCode, UsageSnapshot.longLivedTokenCode);
+    expect(
+      stale.errorMessage,
+      startsWith('No se actualizó: Claude no respondió a tiempo · consumo del'),
+    );
+  });
+
+  test('a stored login never spends a message to read its quota', () async {
+    writeCredentials(expiresAt: _now.add(const Duration(hours: 1)));
+    var requests = 0;
+    final snapshot = await ClaudeUsageClient(
+      now: () => _now,
+      httpGet: (_, _, _) async => ClaudeHttpResponse(200, jsonEncode(_usage)),
+      requestLimits: (_) async {
+        requests++;
+        return null;
+      },
+    ).refresh(profile);
+    expect(snapshot.windows, isNotEmpty);
+    expect(requests, 0);
+  });
+
   test('a login Claude Code ended and cleared asks to relink', () async {
     File(p.join(home.path, 'auth', '.credentials.json')).writeAsStringSync(
       jsonEncode({

@@ -143,6 +143,47 @@ void main() {
     expect(saved, contains('"resets_at":1798138800'));
   });
 
+  test('requested Claude limits are saved even from a failed answer', () async {
+    final database = AppDatabase(NativeDatabase.memory());
+    addTearDown(database.close);
+    final root = Directory.systemTemp.createTempSync('nini-hub-heartbeat-');
+    addTearDown(() => root.deleteSync(recursive: true));
+    final home = p.join(root.path, 'claude-cli', 'primary');
+    Directory(p.join(home, '.runtime')).createSync(recursive: true);
+    final runner = _RecordingProcessRunner(database)
+      ..queuedResults.addAll([
+        _processResult(
+          exitCode: 1,
+          stdout:
+              '{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":'
+              '{"five_hour":{"utilization":1,"resetsAt":1798073400}}}}\n'
+              '{"type":"result","is_error":true,"result":"limit"}\n',
+        ),
+        _processResult(stdout: '{"type":"result","result":"OK"}\n'),
+      ]);
+    final gateway = ProcessHeartbeatCommandGateway(runner);
+    final profile = _profile(toolKey: 'claude-cli', profileHome: home);
+
+    expect(await gateway.requestClaudeLimits(profile), isNull);
+    final saved = File(p.join(home, '.runtime', 'status-line-usage.json'));
+    expect(saved.readAsStringSync(), contains('"used_percentage":100'));
+    expect(runner.calls.single.executable, 'nini-agents');
+    expect(
+      runner.calls.single.arguments,
+      containsAllInOrder(['exec', 'claude-cli/primary', '--', '--tools', '']),
+    );
+
+    expect(
+      await gateway.requestClaudeLimits(profile),
+      'Claude no informó los límites',
+    );
+    runner.error = StateError('missing');
+    expect(
+      await gateway.requestClaudeLimits(profile),
+      'no se pudo ejecutar Claude Code',
+    );
+  });
+
   test(
     'uses restricted agy-cli JSON invocation and cleans up its conversation',
     () async {

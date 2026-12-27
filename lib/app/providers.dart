@@ -130,6 +130,24 @@ final usageProviderProvider = Provider<UsageProvider>(
   }),
 );
 
+/// Reads one account because the user asked for it. Unlike the automatic and
+/// batch reads, a Claude one-year token may spend a minimal message here.
+final requestedUsageProviderProvider = Provider<UsageProvider>((ref) {
+  final shared = ref.watch(usageProviderProvider);
+  if (shared is! ToolUsageProvider) return shared;
+  return ToolUsageProvider({
+    ...shared.providers,
+    'claude-cli': ClaudeUsageProvider(
+      ClaudeUsageClient(
+        renewSession: const ClaudeAuthLoginClient().renewSession,
+        requestLimits: ProcessHeartbeatCommandGateway(
+          ref.watch(processRunnerProvider),
+        ).requestClaudeLimits,
+      ),
+    ),
+  });
+});
+
 final usageOperationGateProvider = Provider<UsageOperationGate>(
   (ref) => SerialUsageOperationGate(
     concurrency: () =>
@@ -581,28 +599,31 @@ final NotifierProvider<UsageController, UsageState> usageControllerProvider =
     NotifierProvider<UsageController, UsageState>(
       () => UsageController.composed((ref) {
         final database = ref.watch(databaseProvider);
-        final refreshProfile = RefreshProfileUsage(
-          completedWhileWaiting: (id) =>
-              ref.read(usageAutoRefreshProvider).recentSnapshot(id),
-          operationGate: ref.watch(usageOperationGateProvider),
-          onPersisted: (id, snapshot) =>
-              ref.read(usageAutoRefreshProvider).observe(id, snapshot),
-          provider: ref.watch(usageProviderProvider),
-          repository: DriftUsageSnapshotRepository(database),
-          activity: ProcessUsageActivityRecorder(
-            ref.watch(processRunnerProvider),
-          ),
-          keepAlive: ref.watch(heartbeatUsageKeepAliveProvider),
-        );
+        RefreshProfileUsage refreshWith(UsageProvider provider) =>
+            RefreshProfileUsage(
+              completedWhileWaiting: (id) =>
+                  ref.read(usageAutoRefreshProvider).recentSnapshot(id),
+              operationGate: ref.watch(usageOperationGateProvider),
+              onPersisted: (id, snapshot) =>
+                  ref.read(usageAutoRefreshProvider).observe(id, snapshot),
+              provider: provider,
+              repository: DriftUsageSnapshotRepository(database),
+              activity: ProcessUsageActivityRecorder(
+                ref.watch(processRunnerProvider),
+              ),
+              keepAlive: ref.watch(heartbeatUsageKeepAliveProvider),
+            );
         final discovery = ref.watch(profileDiscoveryProvider);
         return UsageControllerDependencies(
           refreshUsage: RefreshUsage(
             discovery: discovery,
-            refreshProfile: refreshProfile,
+            refreshProfile: refreshWith(
+              ref.watch(requestedUsageProviderProvider),
+            ),
           ),
           refreshAllUsage: RefreshAllUsage(
             discovery: discovery,
-            refreshProfile: refreshProfile,
+            refreshProfile: refreshWith(ref.watch(usageProviderProvider)),
           ),
           loadUsageCalendar: LoadUsageCalendar(
             repository: DriftUsageCalendarRepository(database),
